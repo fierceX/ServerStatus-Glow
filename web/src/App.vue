@@ -117,7 +117,7 @@ const settings = useLocalStorage('ssglow-settings', {
 const showSettingPanel = ref(false)
 const serverCardCount = computed(() => Math.floor(WindowWidth.value / CARD_WIDTH) || 1)
 
-const { data, loading, error } = usePolling(() => statusApi.snapshot(), POLL_INTERVAL_MS)
+const { data, loading, error, start } = usePolling(() => statusApi.snapshot(), POLL_INTERVAL_MS)
 
 const servers = computed<HostSnapshot[]>(() => data.value?.servers ?? [])
 
@@ -150,7 +150,13 @@ async function refreshHistory() {
 }
 
 onMounted(() => {
-  refreshHistory().catch(() => {})
+  start()
+  // 轮询首个快照到达后再拉一次历史（mount 时列表尚为空）
+})
+
+watch(() => servers.value.length, (n) => {
+  if (n > 0)
+    refreshHistory().catch(() => {})
 })
 </script>
 
