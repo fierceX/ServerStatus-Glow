@@ -1,0 +1,130 @@
+//! 客户端配置（设计 §17.2）：`client.toml` + 约 8 个覆盖 flag
+//! (addr/token/interval/iface/exclude-iface/online/lite/debug) + `--register-code` 引导注册。
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    /// http://host:port/report
+    pub addr: String,
+    /// 注册接口发放（host_id）
+    pub host_id: String,
+    /// 凭证 key_id
+    pub key_id: String,
+    /// 凭证 secret（hex；HMAC 用）
+    pub secret: String,
+    /// 上报间隔（秒）
+    pub interval: u64,
+    pub iface: Vec<String>,
+    pub exclude_iface: Vec<String>,
+    /// 0=自动探测, 1=ipv4, 2=ipv6, 3=both
+    pub online: u8,
+    /// 精简模式：静态信息仅每分钟上报一次（客户端固定带上 sys_info 频率控制）
+    pub lite: bool,
+    pub debug: bool,
+    /// 注册码（一次性；注册成功后应写回 host_id/key_id/secret）
+    pub register_code: Option<String>,
+    /// 注册服务地址（默认 = addr 的 origin）
+    pub register_addr: Option<String>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        ClientConfig {
+            addr: "http://127.0.0.1:8080/report".into(),
+            host_id: String::new(),
+            key_id: String::new(),
+            secret: String::new(),
+            interval: 5,
+            iface: vec![],
+            exclude_iface: vec!["lo", "docker", "vnet", "veth", "vmbr", "kube", "br-"]
+                .into_iter()
+                .map(|s| s.to_string())
+                .collect(),
+            online: 0,
+            lite: false,
+            debug: false,
+            register_code: None,
+            register_addr: None,
+        }
+    }
+}
+
+impl ClientConfig {
+    pub fn load(path: &Path) -> Result<ClientConfig> {
+        if !path.exists() {
+            return Ok(ClientConfig::default());
+        }
+        let text = std::fs::read_to_string(path)?;
+        Ok(toml::from_str(&text)?)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let text = toml::to_string_pretty(self)?;
+        std::fs::write(path, text)?;
+        Ok(())
+    }
+
+    /// 应用 CLI 覆盖（仅可覆盖项）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_overrides(
+        &mut self,
+        addr: Option<&str>,
+        token: Option<&str>,
+        interval: Option<u64>,
+        iface: Option<&[String]>,
+        exclude_iface: Option<&[String]>,
+        online: Option<u8>,
+        lite: bool,
+        debug: bool,
+        config_path: &Path,
+    ) -> Result<()> {
+        if let Some(a) = addr {
+            self.addr = a.to_string();
+        }
+        if let Some(t) = token {
+            let parts: Vec<&str> = t.split(':').collect();
+            if parts.len() != 3 {
+                bail!("--token must be host_id:key_id:secret");
+            }
+            self.host_id = parts[0].to_string();
+            self.key_id = parts[1].to_string();
+            self.secret = parts[2].to_string();
+        }
+        if let Some(i) = interval {
+            self.interval = i.max(1);
+        }
+        if let Some(v) = iface {
+            self.iface = v.to_vec();
+        }
+        if let Some(v) = exclude_iface {
+            self.exclude_iface = v.to_vec();
+        }
+        if let Some(o) = online {
+            self.online = o;
+        }
+        self.lite = lite;
+        self.debug = debug;
+        if self.host_id.is_empty() || self.key_id.is_empty() || self.secret.is_empty() {
+            // 未配置凭证：打印默认配置文件后退出
+            let default_path = config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .join("client.toml.example");
+            let _ = std::fs::write(&default_path, toml::to_string_pretty(&ClientConfig::default())?);
+            bail!(
+                "credentials missing: pass --token host_id:key_id:secret, or use --register-code (see {})",
+                default_path.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn state_path(&self, config_path: &Path) -> PathBuf {
+        config_path.with_extension("state")
+    }
+}

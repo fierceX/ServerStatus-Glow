@@ -1,0 +1,489 @@
+//! HTTP 层（设计 §7.4）：/report（protobuf + HMAC）、/api/v1/*（只读 + 注册 + admin JWT）、
+//! /internal/*（service token，供未来 glow-ai）、/healthz、/openapi.json、SPA 静态。
+//! CORS：同源或显式白名单（移除旧 `CORS Any`）。
+
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use glow_server_core::*;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use utoipa::{OpenApi, ToSchema};
+
+pub type AppState = Arc<AppInner>;
+
+pub struct AppInner {
+    pub ingest: IngestService,
+    pub registry: Registry,
+    pub query: SqlQueryService,
+    pub store: Arc<SqliteStore>,
+    pub jwt_secret: Vec<u8>,
+    pub admin_user: String,
+    pub admin_pass: String,
+    pub internal_token: String,
+}
+
+// ---------- DTO ----------
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct RegisterReq {
+    pub code: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RegisterResp {
+    pub host_id: String,
+    pub key_id: String,
+    pub secret: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct AdminAuthReq {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AdminAuthResp {
+    pub token: String,
+    pub exp: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct Health {
+    pub ok: bool,
+    pub version: String,
+}
+
+// ---------- OpenAPI ----------
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(
+        register,
+        admin_auth,
+        admin_hosts,
+        api_status,
+        api_hosts,
+        api_history,
+        api_alerts,
+        api_incidents,
+        api_uptime,
+        api_export,
+        healthz
+    ),
+    components(schemas(RegisterReq, RegisterResp, AdminAuthReq, AdminAuthResp, Health))
+)]
+pub struct ApiDoc;
+
+pub fn router(state: AppState) -> Router {
+    let public = Router::new()
+        .route("/api/v1/status", get(api_status))
+        .route("/api/v1/hosts", get(api_hosts))
+        .route("/api/v1/history", get(api_history))
+        .route("/api/v1/alerts", get(api_alerts))
+        .route("/api/v1/incidents", get(api_incidents))
+        .route("/api/v1/uptime", get(api_uptime))
+        .route("/api/v1/export", get(api_export))
+        .route("/api/v1/register", post(register))
+        .route("/api/v1/admin/auth", post(admin_auth));
+
+    let admin = Router::new()
+        .route("/api/v1/admin/hosts", get(admin_hosts))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), admin_guard));
+
+    let internal = Router::new()
+        .route("/internal/status", get(api_status))
+        .route("/internal/hosts", get(api_hosts))
+        .route("/internal/history", get(api_history))
+        .route("/internal/alerts", get(api_alerts))
+        .route("/internal/incidents", get(api_incidents))
+        .route("/internal/uptime", get(api_uptime))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), internal_guard));
+
+    Router::new()
+        .route("/report", post(report))
+        .route("/healthz", get(healthz))
+        .route("/openapi.json", get(openapi))
+        .merge(public)
+        .merge(admin)
+        .merge(internal)
+        .fallback(static_handler)
+        .with_state(state)
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct HistoryParams {
+    #[serde(default)]
+    pub host: Option<String>,
+    pub start: i64,
+    pub end: i64,
+    #[serde(default)]
+    pub granularity: Option<i64>,
+    #[serde(default)]
+    pub disks: bool,
+    #[serde(default)]
+    pub cursor: Option<i64>,
+    #[serde(default = "default_limit")]
+    pub limit: u32,
+}
+
+fn default_limit() -> u32 {
+    500
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct UptimeParams {
+    pub host: String,
+    #[serde(default)]
+    pub range: Option<String>,
+}
+
+// ---------- 鉴权中间件 ----------
+
+async fn admin_guard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let Some(token) = token else {
+        return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
+    };
+    if !verify_jwt(&state.jwt_secret, token) {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
+    next.run(req).await
+}
+
+async fn internal_guard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if state.internal_token.is_empty() {
+        return (StatusCode::FORBIDDEN, "internal api disabled").into_response();
+    }
+    let provided = headers
+        .get("x-service-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if provided != state.internal_token {
+        return (StatusCode::UNAUTHORIZED, "bad service token").into_response();
+    }
+    next.run(req).await
+}
+
+fn verify_jwt(secret: &[u8], token: &str) -> bool {
+    use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+    decode::<serde_json::Value>(
+        token,
+        &DecodingKey::from_secret(secret),
+        &Validation::new(Algorithm::HS256),
+    )
+    .is_ok()
+}
+
+pub fn issue_jwt(
+    secret: &[u8],
+    sub: &str,
+    ttl_secs: u64,
+) -> std::result::Result<(String, u64), jsonwebtoken::errors::Error> {
+    use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let exp = now + ttl_secs;
+    let claims = serde_json::json!({ "sub": sub, "exp": exp });
+    let token = encode(
+        &Header::new(Algorithm::HS256),
+        &claims,
+        &EncodingKey::from_secret(secret),
+    )?;
+    Ok((token, exp))
+}
+
+// ---------- handlers ----------
+
+async fn report(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let ct = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    if ct != "application/x-protobuf" {
+        return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "expected application/x-protobuf").into_response();
+    }
+    let hdr = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let ih = IngestHeaders {
+        host_id: hdr(glow_protocol::hmac::HDR_HOST_ID),
+        key_id: hdr(glow_protocol::hmac::HDR_KEY_ID),
+        ts: headers
+            .get(glow_protocol::hmac::HDR_TIMESTAMP)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        seq: headers
+            .get(glow_protocol::hmac::HDR_SEQ)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        signature: hdr(glow_protocol::hmac::HDR_SIGNATURE),
+    };
+    if ih.host_id.is_empty() || ih.key_id.is_empty() || ih.signature.is_empty() {
+        return (StatusCode::BAD_REQUEST, "missing auth headers").into_response();
+    }
+    match state.ingest.ingest(&body, &ih).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => match e {
+            ServiceError::QueueFull => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "1")],
+                "queue full",
+            )
+                .into_response(),
+            ServiceError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, e.to_string()).into_response(),
+            ServiceError::Invalid(_) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            other => {
+                tracing::error!(error = %other, "ingest failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()).into_response()
+            }
+        },
+    }
+}
+
+/// POST /api/v1/register — 一次性注册码
+#[utoipa::path(post, path = "/api/v1/register", request_body = RegisterReq, responses((status = 200, body = RegisterResp)))]
+async fn register(State(state): State<AppState>, Json(req): Json<RegisterReq>) -> Response {
+    match state.registry.register(&req.code, req.name.as_deref()).await {
+        Ok(r) => (StatusCode::OK, Json(r)).into_response(),
+        Err(e) => match e {
+            ServiceError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, e.to_string()).into_response(),
+            ServiceError::QueueFull => (StatusCode::TOO_MANY_REQUESTS, "queue full").into_response(),
+            other => (StatusCode::BAD_REQUEST, other.to_string()).into_response(),
+        },
+    }
+}
+
+/// POST /api/v1/admin/auth — JWT
+#[utoipa::path(post, path = "/api/v1/admin/auth", request_body = AdminAuthReq, responses((status = 200, body = AdminAuthResp)))]
+async fn admin_auth(State(state): State<AppState>, Json(req): Json<AdminAuthReq>) -> Response {
+    if req.username != state.admin_user || req.password != state.admin_pass {
+        return (StatusCode::UNAUTHORIZED, "bad credentials").into_response();
+    }
+    match issue_jwt(&state.jwt_secret, &req.username, 7 * 86400) {
+        Ok((token, exp)) => (StatusCode::OK, Json(AdminAuthResp { token, exp })).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/admin/hosts（JWT）
+#[utoipa::path(get, path = "/api/v1/admin/hosts", responses((status = 200)))]
+async fn admin_hosts(State(state): State<AppState>) -> Response {
+    match state.query.hosts_meta(&HostFilter::default()).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/status
+#[utoipa::path(get, path = "/api/v1/status", responses((status = 200)))]
+async fn api_status(State(state): State<AppState>) -> Response {
+    match state.query.current_snapshot().await {
+        Ok(snaps) => {
+            let updated = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "updated": updated, "servers": snaps })),
+            )
+                .into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/hosts
+#[utoipa::path(get, path = "/api/v1/hosts", responses((status = 200)))]
+async fn api_hosts(State(state): State<AppState>) -> Response {
+    match state.query.hosts_meta(&HostFilter::default()).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/history
+#[utoipa::path(get, path = "/api/v1/history", responses((status = 200)))]
+async fn api_history(State(state): State<AppState>, Query(p): Query<HistoryParams>) -> Response {
+    let gran = p.granularity.map(Granularity::from_secs);
+    let q = HistoryQuery {
+        host: p.host,
+        start: p.start,
+        end: p.end,
+        granularity: gran,
+        disks: p.disks,
+        cursor: p.cursor,
+        limit: p.limit,
+    };
+    match state.query.history(q).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => match e {
+            ServiceError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+            other => (StatusCode::BAD_REQUEST, other.to_string()).into_response(),
+        },
+    }
+}
+
+/// GET /api/v1/alerts
+#[utoipa::path(get, path = "/api/v1/alerts", responses((status = 200)))]
+async fn api_alerts(State(state): State<AppState>) -> Response {
+    match state.query.list_alerts(&AlertQuery::default()).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/incidents
+#[utoipa::path(get, path = "/api/v1/incidents", responses((status = 200)))]
+async fn api_incidents(State(state): State<AppState>) -> Response {
+    match state.query.list_incidents(&IncidentQuery::default()).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/uptime?host=&range=day|month|year
+#[utoipa::path(get, path = "/api/v1/uptime", responses((status = 200)))]
+async fn api_uptime(State(state): State<AppState>, Query(p): Query<UptimeParams>) -> Response {
+    let range = match p.range.as_deref() {
+        Some("month") => UptimeRange::Month,
+        Some("year") => UptimeRange::Year,
+        _ => UptimeRange::Day,
+    };
+    match state.query.uptime(UptimeQuery { host: p.host, range }).await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => match e {
+            ServiceError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
+            other => (StatusCode::BAD_REQUEST, other.to_string()).into_response(),
+        },
+    }
+}
+
+/// GET /api/v1/export?format=csv — text/csv 分块流式（非 SSE）
+#[utoipa::path(get, path = "/api/v1/export", responses((status = 200, content_type = "text/csv")))]
+async fn api_export(State(state): State<AppState>, Query(p): Query<HistoryParams>) -> Response {
+    // 简化：CSV 流式查询参数与 history 一致（start/end/host/granularity 必填）
+    let gran = p.granularity.map(Granularity::from_secs);
+    let q = HistoryQuery {
+        host: p.host,
+        start: p.start,
+        end: p.end,
+        granularity: gran,
+        disks: p.disks,
+        cursor: p.cursor,
+        limit: p.limit,
+    };
+    match state.query.export_csv(q).await {
+        Ok(stream) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"export.csv\"")
+            .body(Body::from_stream(stream))
+            .unwrap()
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// GET /healthz
+#[utoipa::path(get, path = "/healthz", responses((status = 200, body = Health)))]
+async fn healthz(State(state): State<AppState>) -> Response {
+    let ok = state
+        .store
+        .read()
+        .map(|c| c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).is_ok())
+        .unwrap_or(false);
+    if ok {
+        (
+            StatusCode::OK,
+            Json(Health {
+                ok: true,
+                version: env!("CARGO_PKG_VERSION").into(),
+            }),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(Health {
+                ok: false,
+                version: env!("CARGO_PKG_VERSION").into(),
+            }),
+        )
+            .into_response()
+    }
+}
+
+async fn openapi() -> Response {
+    match ApiDoc::openapi().to_json() {
+        Ok(spec) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(spec))
+            .unwrap()
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+// ---------- static SPA ----------
+
+#[derive(rust_embed::RustEmbed)]
+#[folder = "../../web/dist/"]
+struct Static;
+
+async fn static_handler(uri: axum::http::Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let path = if path.is_empty() { "index.html" } else { path };
+    if let Some(f) = Static::get(path) {
+        let mime = mime_guess::from_path(path).first_or_octet_stream();
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime.as_ref())
+            .body(Body::from(f.data.into_owned()))
+            .unwrap()
+            .into_response();
+    }
+    // SPA fallback
+    if let Some(f) = Static::get("index.html") {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Body::from(f.data.into_owned()))
+            .unwrap()
+            .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        "web/dist not built (run `pnpm build`)".to_string(),
+    )
+        .into_response()
+}

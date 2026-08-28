@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package glow.report.v1;
+
+// 上报报文的唯一生产/调试通道：POST /report，Content-Type: application/x-protobuf。
+// 鉴权：HMAC-SHA256，签名串见 crates/protocol/src/hmac.rs（规范化，禁止裸拼接）。
+
+message DiskInfo {
+  string mount = 1;
+  string fs = 2;
+  uint64 total = 3;
+  uint64 used = 4;
+  uint64 free = 5;
+}
+
+// carrier 固定取 'cu' | 'ct' | 'cm'（网络质量探测）
+message NetQuality {
+  string carrier = 1;
+  double latency_ms = 2;
+  double loss_rate = 3;
+}
+
+// 插件化采集器声明输出的自定义键值指标
+message CustomMetric {
+  string key = 1;
+  double value = 2;
+}
+
+message SysInfo {
+  string host_name = 1;
+  string os_name = 2;
+  string os_arch = 3;
+  string os_release = 4;
+  string kernel_version = 5;
+  uint32 cpu_num = 6;
+  string cpu_brand = 7;
+  string cpu_vendor_id = 8;
+  uint64 boot_time = 9;
+  string client_version = 10;
+}
+
+message ReportRequest {
+  // 注册接口发放；请求头同步携带（见 hmac.rs 头常量）
+  string host_id = 1;
+  string key_id = 2;
+  // 客户端单调序号，作用域 (host_id, key_id)；服务端默认仅接受 seq == seq_last + 1
+  uint64 seq = 3;
+  // UTC 秒；允许 ±300s
+  uint64 ts = 4;
+
+  double cpu = 5;
+  double load_1 = 6;
+  double load_5 = 7;
+  double load_15 = 8;
+
+  uint64 memory_total = 9;
+  uint64 memory_used = 10;
+  uint64 swap_total = 11;
+  uint64 swap_used = 12;
+
+  // 累计计数
+  uint64 network_in = 13;
+  uint64 network_out = 14;
+  // 瞬时速率 B/s（聚合层额外提供 delta）
+  uint64 network_rx = 15;
+  uint64 network_tx = 16;
+
+  bool online4 = 17;
+  bool online6 = 18;
+
+  uint32 tcp_estab = 19;
+  uint32 udp = 20;
+  uint32 process = 21;
+  uint32 thread = 22;
+
+  repeated DiskInfo disks = 23;
+  repeated NetQuality net_quality = 24;
+  repeated CustomMetric custom = 25;
+  optional SysInfo sys_info = 26;
+}

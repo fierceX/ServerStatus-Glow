@@ -1,0 +1,50 @@
+{
+  "name": "server-status-glow",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc && vite build",
+    "dev": "vite --host",
+    "lint": "eslint --ext .js,.jsx,.ts,.tsx,.vue src",
+    "typecheck": "vue-tsc --noEmit",
+    "preview": "vite preview",
+    "gen:types": "openapi-typescript http://127.0.0.1:8080/openapi.json -o src/api/generated.d.ts"
+  },
+  "dependencies": {
+    "@vueuse/core": "^10.5.0",
+    "echarts": "^5.4.3",
+    "vue": "^3.3.4",
+    "vue-echarts": "^6.6.1"
+  },
+  "devDependencies": {
+    "@antfu/eslint-config": "^0.43.1",
+    "@types/node": "^18.18.4",
+    "@vitejs/plugin-vue": "^4.4.0",
+    "autoprefixer": "^10.4.16",
+    "eslint": "^8.51.0",
+    "openapi-typescript": "^7.13.0",
+    "postcss": "^8.4.31",
+    "tailwindcss": "^3.3.3",
+    "typescript": "~5.2.2",
+    "unplugin-auto-import": "^0.16.6",
+    "unplugin-vue-components": "^0.25.2",
+    "vite": "^4.4.11",
+    "vue-tsc": "^1.8.18"
+  },
+  "eslintConfig": {
+    "extends": "@antfu",
+    "rules": {
+      "vue/block-order": [
+        "error",
+        {
+          "order": [
+            "template",
+            "script",
+            "style"
+          ]
+        }
+      ]
+    }
+  }
+}

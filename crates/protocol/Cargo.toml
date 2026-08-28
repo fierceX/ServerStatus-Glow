@@ -1,0 +1,17 @@
+[package]
+name = "glow-protocol"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "ServerStatus-Glow wire protocol: protobuf reports + HMAC auth"
+license = "Apache-2.0"
+
+[dependencies]
+hmac = "0.12"
+prost = "0.14"
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.10"
+subtle = "2.6"
+
+[build-dependencies]
+prost-build = "0.14"

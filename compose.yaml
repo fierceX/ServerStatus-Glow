@@ -1,0 +1,24 @@
+services:
+  server:
+    build: .
+    image: serverstatus-glow:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./stats.db:/data/stats.db
+      - ./config.toml:/data/config.toml:ro
+      - ./certs:/data/certs:ro
+    environment:
+      SSR_MASTER_KEY: ${SSR_MASTER_KEY:?set in .env}
+      SSR_ADMIN_PASS: ${SSR_ADMIN_PASS:?set in .env}
+      SSR_JWT_SECRET: ${SSR_JWT_SECRET:?set in .env}
+    restart: unless-stopped
+
+  # 可选：glow-ai sidecar（M6 交付；compose profile `ai` 启用）
+  # ai:
+  #   profile: ai
+  #   build: ./crates/glow-ai
+  #   environment:
+  #     GLOW_SERVER_TOKEN: ${GLOW_SERVER_TOKEN:?}
+  #   volumes:
+  #     - ./certs:/data/certs:ro

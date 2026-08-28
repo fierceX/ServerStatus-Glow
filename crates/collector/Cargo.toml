@@ -1,0 +1,25 @@
+[package]
+name = "glow-collector"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "ServerStatus-Glow collector: HTTP protobuf + HMAC reporting"
+license = "Apache-2.0"
+
+[[bin]]
+name = "glow-collector"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive", "env"] }
+glow-protocol = { path = "../protocol" }
+prost = "0.14"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sysinfo = "0.38"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "fs", "io-util", "sync"] }
+toml = "1.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

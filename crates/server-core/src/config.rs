@@ -1,0 +1,386 @@
+//! TypedConfig（设计 §7.3）：严格解析 + 校验 + 分层覆盖。
+//! 分层：`config.toml` → `SSR_*` 环境变量 → `secrets.toml`（最高优先）。
+//! 生产默认：`admin_pass`/`jwt_secret` 为空则 fail-fast；仅 `--dev-insecure` 可放行。
+
+use crate::error::{Result, ServiceError};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+pub const DEV_PASS: &str = "dev-insecure-pass";
+pub const DEV_JWT_SECRET: &str = "dev-insecure-jwt-secret";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigFile {
+    /// 如 "0.0.0.0:8080"
+    pub http_addr: String,
+    /// SQLite 文件路径
+    pub db_path: String,
+    /// 主机离线判定阈值（秒）
+    pub offline_secs: u64,
+    /// 只读连接池大小
+    pub read_pool_size: u32,
+    /// 双优先级队列容量（high: ingest/alert/credential; low: aggregation/cleanup）
+    pub queue_high_cap: usize,
+    pub queue_low_cap: usize,
+    pub admin_user: String,
+    pub admin_pass: String,
+    pub jwt_secret: String,
+    /// /internal/* 服务凭证（glow-ai 侧），可为空（禁用内部 API）
+    pub internal_token: String,
+    /// 一次性注册码（consumed on use）
+    pub registration_codes: Vec<String>,
+    /// 凭证密钥派生 master key（secrets.toml 或 env 提供）
+    pub master_key: String,
+    /// TOML 启动种子主机（元数据落库；仅种子，运行期以 DB 为准）
+    pub seed_hosts: Vec<SeedHost>,
+    pub retention_raw_days: u64,
+    pub retention_agg_days: u64,
+    pub aggregation: AggregationConfig,
+    pub static_spa: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SeedHost {
+    pub name: String,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub meta_json: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AggregationConfig {
+    /// 级联聚合开关
+    pub enabled: bool,
+    /// 每粒度扫描间隔（秒；错峰由任务自行 stagger）
+    pub tick_secs: u64,
+    /// 单批写入 bucket 数上限（设计：≤1000 行/批）
+    pub batch_buckets: usize,
+    /// 最多扫描到此（秒）；0 = 推到当前时间
+    pub max_lookback_secs: u64,
+}
+
+impl Default for ConfigFile {
+    fn default() -> Self {
+        ConfigFile {
+            http_addr: "0.0.0.0:8080".into(),
+            db_path: "stats.db".into(),
+            offline_secs: 60,
+            read_pool_size: 4,
+            queue_high_cap: 4096,
+            queue_low_cap: 4096,
+            admin_user: "admin".into(),
+            admin_pass: String::new(),
+            jwt_secret: String::new(),
+            internal_token: String::new(),
+            registration_codes: vec![],
+            master_key: String::new(),
+            seed_hosts: vec![],
+            retention_raw_days: 7,
+            retention_agg_days: 365,
+            aggregation: AggregationConfig::default(),
+            static_spa: true,
+        }
+    }
+}
+
+impl Default for AggregationConfig {
+    fn default() -> Self {
+        AggregationConfig {
+            enabled: true,
+            tick_secs: 60,
+            batch_buckets: 1000,
+            max_lookback_secs: 0,
+        }
+    }
+}
+
+/// 校验后的运行期配置。
+#[derive(Debug, Clone)]
+pub struct TypedConfig {
+    pub file: ConfigFile,
+    pub dev_insecure: bool,
+    pub config_path: PathBuf,
+    pub secrets_path: Option<PathBuf>,
+}
+
+impl TypedConfig {
+    /// 加载 + 分层 + 校验；`dev_insecure` 仅影响空口令策略。
+    /// secrets 文件（可选）：`<config_dir>/secrets.toml`，键：admin_pass/jwt_secret/master_key。
+    pub fn load(config_path: &Path, dev_insecure: bool) -> Result<TypedConfig> {
+        let text = std::fs::read_to_string(config_path)
+            .map_err(|e| ServiceError::invalid(format!("read config {}: {e}", config_path.display())))?;
+        let mut cfg: ConfigFile =
+            toml::from_str(&text).map_err(|e| ServiceError::invalid(format!("parse config: {e}")))?;
+
+        // 分层 2：SSR_* 环境变量
+        apply_env(&mut cfg);
+
+        // 分层 3：secrets.toml（与配置文件同目录）
+        let secrets_path = config_path
+            .parent()
+            .map(|p| p.join("secrets.toml"))
+            .filter(|p| p.exists());
+        if let Some(sp) = &secrets_path {
+            let stext = std::fs::read_to_string(sp)
+                .map_err(|e| ServiceError::invalid(format!("read secrets {}: {e}", sp.display())))?;
+            let sec: SecretsFile =
+                toml::from_str(&stext).map_err(|e| ServiceError::invalid(format!("parse secrets: {e}")))?;
+            if !sec.admin_pass.is_empty() {
+                cfg.admin_pass = sec.admin_pass;
+            }
+            if !sec.jwt_secret.is_empty() {
+                cfg.jwt_secret = sec.jwt_secret;
+            }
+            if !sec.master_key.is_empty() {
+                cfg.master_key = sec.master_key;
+            }
+        }
+
+        validate(&cfg, dev_insecure)?;
+        Ok(TypedConfig {
+            file: cfg,
+            dev_insecure,
+            config_path: config_path.to_path_buf(),
+            secrets_path,
+        })
+    }
+
+    /// `--config-test` 报告（2.4/7.3：覆盖全部规则，输出校验报告）。
+    pub fn report(&self) -> String {
+        let mut r = String::new();
+        r.push_str(&format!("config: {}\n", self.config_path.display()));
+        if let Some(sp) = &self.secrets_path {
+            r.push_str(&format!("secrets: {}\n", sp.display()));
+        }
+        r.push_str(&format!("http_addr: {}\n", self.file.http_addr));
+        r.push_str(&format!("db_path: {}\n", self.file.db_path));
+        r.push_str(&format!("admin_user: {}\n", self.file.admin_user));
+        r.push_str(&format!(
+            "admin_pass: {}\n",
+            if self.dev_insecure && self.file.admin_pass == DEV_PASS {
+                "(dev-insecure)"
+            } else {
+                "set"
+            }
+        ));
+        r.push_str(&format!(
+            "jwt_secret: {}\n",
+            if self.file.jwt_secret.is_empty() {
+                "EMPTY"
+            } else {
+                "set"
+            }
+        ));
+        r.push_str(&format!(
+            "master_key: {}\n",
+            if self.file.master_key.is_empty() {
+                "EMPTY"
+            } else {
+                "set"
+            }
+        ));
+        r.push_str(&format!(
+            "internal_token: {}\n",
+            if self.file.internal_token.is_empty() {
+                "(disabled)"
+            } else {
+                "set"
+            }
+        ));
+        r.push_str(&format!("registration_codes: {}\n", self.file.registration_codes.len()));
+        r.push_str(&format!("seed_hosts: {}\n", self.file.seed_hosts.len()));
+        r.push_str(&format!("aggregation: enabled={}\n", self.file.aggregation.enabled));
+        r.push_str("VALID\n");
+        r
+    }
+}
+
+fn validate(cfg: &ConfigFile, dev_insecure: bool) -> Result<()> {
+    let mut errs: Vec<String> = Vec::new();
+
+    if cfg.admin_user.trim().is_empty() {
+        errs.push("admin_user must not be empty".into());
+    }
+    if cfg.admin_pass.is_empty() && !dev_insecure {
+        errs.push("admin_pass must be set (or use --dev-insecure)".into());
+    }
+    if cfg.jwt_secret.is_empty() && !dev_insecure {
+        errs.push("jwt_secret must be set (or use --dev-insecure)".into());
+    }
+    if cfg.master_key.is_empty() {
+        errs.push("master_key must be set (credentials are HKDF-derived)".into());
+    }
+    if cfg.http_addr.trim().is_empty() {
+        errs.push("http_addr must not be empty".into());
+    }
+    if cfg.offline_secs == 0 {
+        errs.push("offline_secs must be > 0".into());
+    }
+    if cfg.read_pool_size == 0 || cfg.read_pool_size > 32 {
+        errs.push("read_pool_size must be in 1..=32".into());
+    }
+    if cfg.queue_high_cap == 0 || cfg.queue_low_cap == 0 {
+        errs.push("queue capacities must be > 0".into());
+    }
+    if cfg.aggregation.batch_buckets == 0 || cfg.aggregation.batch_buckets > 1000 {
+        errs.push("aggregation.batch_buckets must be in 1..=1000".into());
+    }
+
+    // 重复主机名（种子）fail-fast
+    let mut seen: HashSet<&str> = HashSet::new();
+    for h in &cfg.seed_hosts {
+        if h.name.trim().is_empty() {
+            errs.push("seed host name must not be empty".into());
+            continue;
+        }
+        if !seen.insert(h.name.as_str()) {
+            errs.push(format!("duplicate seed host name: {}", h.name));
+        }
+    }
+    // 重复注册码 fail-fast
+    let mut codes: HashSet<&str> = HashSet::new();
+    for c in &cfg.registration_codes {
+        if c.trim().is_empty() {
+            errs.push("registration code must not be empty".into());
+            continue;
+        }
+        if !codes.insert(c.as_str()) {
+            errs.push(format!("duplicate registration code: {c}"));
+        }
+    }
+
+    if !errs.is_empty() {
+        return Err(ServiceError::invalid(format!(
+            "config validation failed:\n  {}",
+            errs.join("\n  ")
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SecretsFile {
+    #[serde(default)]
+    admin_pass: String,
+    #[serde(default)]
+    jwt_secret: String,
+    #[serde(default)]
+    master_key: String,
+}
+
+fn apply_env(cfg: &mut ConfigFile) {
+    let get = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if let Some(v) = get("SSR_ADDR") {
+        cfg.http_addr = v;
+    }
+    if let Some(v) = get("SSR_DB_PATH") {
+        cfg.db_path = v;
+    }
+    if let Some(v) = get("SSR_ADMIN_USER") {
+        cfg.admin_user = v;
+    }
+    if let Some(v) = get("SSR_ADMIN_PASS") {
+        cfg.admin_pass = v;
+    }
+    if let Some(v) = get("SSR_JWT_SECRET") {
+        cfg.jwt_secret = v;
+    }
+    if let Some(v) = get("SSR_INTERNAL_TOKEN") {
+        cfg.internal_token = v;
+    }
+    if let Some(v) = get("SSR_MASTER_KEY") {
+        cfg.master_key = v;
+    }
+    if let Some(v) = get("SSR_OFFLINE_SECS") {
+        if let Ok(n) = v.parse() {
+            cfg.offline_secs = n;
+        }
+    }
+    if let Some(v) = get("SSR_READ_POOL_SIZE") {
+        if let Ok(n) = v.parse() {
+            cfg.read_pool_size = n;
+        }
+    }
+    if let Some(v) = get("SSR_REGISTER_CODE") {
+        if !cfg.registration_codes.contains(&v) {
+            cfg.registration_codes.push(v);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_cfg(dir: &Path, content: &str) -> PathBuf {
+        let p = dir.join("config.toml");
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        p
+    }
+
+    #[test]
+    fn empty_admin_pass_fails_without_dev_insecure() {
+        let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = write_cfg(
+            &dir,
+            "master_key = \"mk\"\nadmin_user=\"admin\"\nadmin_pass=\"\"\njwt_secret=\"\"\n",
+        );
+        assert!(TypedConfig::load(&p, false).is_err());
+        assert!(TypedConfig::load(&p, true).is_ok());
+    }
+
+    #[test]
+    fn duplicate_seed_hosts_fail() {
+        let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = write_cfg(
+            &dir,
+            "master_key=\"mk\"\nadmin_pass=\"x\"\njwt_secret=\"y\"\nseed_hosts=[{name=\"h1\"},{name=\"h1\"}]\n",
+        );
+        let err = TypedConfig::load(&p, false).unwrap_err();
+        assert!(err.to_string().contains("duplicate seed host name: h1"));
+    }
+
+    #[test]
+    fn duplicate_registration_codes_fail() {
+        let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = write_cfg(
+            &dir,
+            "master_key=\"mk\"\nadmin_pass=\"x\"\njwt_secret=\"y\"\nregistration_codes=[\"a\",\"a\"]\n",
+        );
+        let err = TypedConfig::load(&p, false).unwrap_err();
+        assert!(err.to_string().contains("duplicate registration code: a"));
+    }
+
+    #[test]
+    fn secrets_file_overrides() {
+        let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = write_cfg(&dir, "master_key=\"mk\"\nadmin_pass=\"x\"\njwt_secret=\"y\"\n");
+        std::fs::write(dir.join("secrets.toml"), "admin_pass=\"from-secrets\"\n").unwrap();
+        let cfg = TypedConfig::load(&p, false).unwrap();
+        assert_eq!(cfg.file.admin_pass, "from-secrets");
+        assert_eq!(cfg.file.jwt_secret, "y");
+    }
+
+    #[test]
+    fn env_override() {
+        std::env::set_var("SSR_ADMIN_PASS", "envpass");
+        let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = write_cfg(&dir, "master_key=\"mk\"\nadmin_pass=\"x\"\njwt_secret=\"y\"\n");
+        let cfg = TypedConfig::load(&p, false).unwrap();
+        std::env::remove_var("SSR_ADMIN_PASS");
+        assert_eq!(cfg.file.admin_pass, "envpass");
+    }
+}

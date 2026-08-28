@@ -1,0 +1,193 @@
+//! Schema 契约 + HMAC ingest 全链路测试：
+//! 空库执行 schema.sql → PRAGMA foreign_key_check / user_version；注册 → 签名上报 →
+//! 204(Accepted) → 幂等(Replayed) → 缺口(Gap=400) → 坏签名(401) → 过期时间戳(400)。
+
+use glow_protocol::hmac;
+use glow_protocol::pb::ReportRequest;
+use glow_protocol::policy::check_seq;
+use glow_server_core::*;
+use prost::Message;
+use std::sync::Arc;
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn schema_contract_empty_db() {
+    let store = SqliteStore::open_ephemeral().unwrap();
+    let conn = store.read().unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 1, "schema init must set user_version=1");
+    // 外键契约：foreign_key_check 必须无违反
+    let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
+    let violations: Vec<i64> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+    assert!(violations.is_empty(), "foreign_key_check must be clean");
+    // 关键表存在
+    for t in [
+        "hosts",
+        "host_credentials",
+        "stats_raw",
+        "disk_snapshots",
+        "net_quality",
+        "agg_stats",
+        "alert_rules",
+        "alert_state",
+        "incidents",
+        "notification_outbox",
+    ] {
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                [t],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "missing table {t}");
+    }
+    // seq CHECK 约束生效（用写连接；读连接为 query_only）
+    let wconn = store.open_writer().unwrap();
+    let err = wconn
+        .execute("INSERT INTO stats_raw(host_id, ts, seq) VALUES(1, 1, 0)", [])
+        .unwrap_err();
+    assert!(err.to_string().contains("CHECK"), "seq>0 CHECK enforced: {err}");
+}
+
+#[tokio::test]
+async fn ingest_full_flow() {
+    let store = Arc::new(SqliteStore::open_ephemeral().unwrap());
+    let writer = store.open_writer().unwrap();
+    let (queue, handle) = WriteQueue::spawn(writer, 64, 64);
+    let registry = Registry::new(queue.clone(), vec!["code-1".into()], b"master-key-123");
+    let ing = IngestService::new(store.clone(), queue, b"master-key-123");
+
+    let reg = registry.register("code-1", Some("h1")).await.unwrap();
+    assert_eq!(reg.host_id, "h1");
+
+    // 构造签名样本
+    let ts = now();
+    let make_body = |seq: u64, ts: i64| ReportRequest {
+        host_id: reg.host_id.clone(),
+        key_id: reg.key_id.clone(),
+        seq,
+        ts: ts as u64,
+        cpu: 12.5,
+        memory_used: 1024,
+        network_in: 1000,
+        network_out: 2000,
+        online4: true,
+        disks: vec![glow_protocol::pb::DiskInfo {
+            mount: "/".into(),
+            fs: "ext4".into(),
+            total: 100,
+            used: 50,
+            free: 50,
+        }],
+        net_quality: vec![glow_protocol::pb::NetQuality {
+            carrier: "cu".into(),
+            latency_ms: 30.0,
+            loss_rate: 0.0,
+        }],
+        ..Default::default()
+    };
+    let sign_req = |seq: u64, ts: i64| {
+        let body = make_body(seq, ts);
+        let bytes = body.encode_to_vec();
+        let canonical = hmac::canonical_for_body(&reg.host_id, &reg.key_id, ts, seq, &bytes);
+        let secret = hmac::hex_to_bytes(&reg.secret).unwrap();
+        let sig = hmac::sign_hex(&secret, &canonical);
+        (
+            bytes,
+            IngestHeaders {
+                host_id: reg.host_id.clone(),
+                key_id: reg.key_id.clone(),
+                ts,
+                seq,
+                signature: sig,
+            },
+        )
+    };
+
+    // 正常：seq=1 → Accepted
+    let (b1, h1) = sign_req(1, ts);
+    assert_eq!(ing.ingest(&b1, &h1).await.unwrap(), IngestOutcome::Accepted);
+
+    // 同一 seq（seq=1）重放 → Replayed（幂等 ack）
+    let (b2, h2) = sign_req(1, ts);
+    assert_eq!(ing.ingest(&b2, &h2).await.unwrap(), IngestOutcome::Replayed);
+
+    // 顺序 seq=2 → Accepted
+    let (b3, h3) = sign_req(2, ts + 1);
+    assert_eq!(ing.ingest(&b3, &h3).await.unwrap(), IngestOutcome::Accepted);
+
+    // 跳跃 seq=5 → Gap（400 语义）
+    let (b4, h4) = sign_req(5, ts + 2);
+    let err = ing.ingest(&b4, &h4).await.unwrap_err();
+    assert!(err.to_string().contains("sequence gap"), "gap: {err}");
+
+    // 坏签名 → Unauthorized
+    let (b5, mut h5) = sign_req(3, ts + 3);
+    h5.signature = "00".repeat(32);
+    assert!(matches!(
+        ing.ingest(&b5, &h5).await.unwrap_err(),
+        ServiceError::Unauthorized(_)
+    ));
+
+    // 过期时间戳（±300s 之外）→ Invalid
+    let (b6, h6) = sign_req(3, ts - 400);
+    let err = ing.ingest(&b6, &h6).await.unwrap_err();
+    assert!(err.to_string().contains("timestamp"), "ts window: {err}");
+
+    // 未知凭证 → Unauthorized
+    let mut h7 = h3.clone();
+    h7.host_id = "nope".into();
+    let (b7, _x) = (b3.clone(), ());
+    assert!(matches!(
+        ing.ingest(&b7, &h7).await.unwrap_err(),
+        ServiceError::Unauthorized(_)
+    ));
+
+    // 数据落库断言（宿主快照 + seq_last）
+    let svc = SqlQueryService::new(store.clone(), 60);
+    let snaps = svc.current_snapshot().await.unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].cpu, Some(12.5));
+    assert!(snaps[0].online);
+    let conn = store.read().unwrap();
+    let seq_last: i64 = conn
+        .query_row(
+            "SELECT seq_last FROM host_credentials WHERE host_id=(SELECT id FROM hosts WHERE name='h1')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seq_last as u64, 2);
+    // 磁盘/网络质量落库（两次 Accepted：ts 与 ts+1）
+    let disks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM disk_snapshots", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(disks, 2);
+    let nq: i64 = conn
+        .query_row("SELECT COUNT(*) FROM net_quality", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(nq, 2);
+    drop(conn);
+
+    handle.abort();
+}
+
+#[test]
+fn seq_policy_contract() {
+    // 与协议层一致：旧 seq 幂等、跳跃为缺口
+    assert_eq!(check_seq(1, 0), glow_protocol::policy::SeqVerdict::Accept);
+    assert_eq!(check_seq(1, 5), glow_protocol::policy::SeqVerdict::Replay);
+    assert_eq!(check_seq(3, 1), glow_protocol::policy::SeqVerdict::Gap);
+    assert_eq!(check_seq(0, 0), glow_protocol::policy::SeqVerdict::Gap);
+}

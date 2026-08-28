@@ -1,0 +1,37 @@
+[package]
+name = "glow-server"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+description = "ServerStatus-Glow server binary (axum 0.8 + utoipa)"
+license = "Apache-2.0"
+
+[[bin]]
+name = "glow-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8.9"
+axum-extra = { version = "0.12.6", features = ["typed-header"] }
+bytes = "1"
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false }
+glow-protocol = { path = "../protocol" }
+glow-server-core = { path = "../server-core" }
+anyhow = "1.0"
+jsonwebtoken = "11.0"
+mime_guess = "2"
+prost = "0.14"
+rusqlite = "0.40"
+rust-embed = { version = "8.12", features = ["mime-guess"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time", "io-util", "sync", "fs"] }
+tower-http = { version = "0.7", features = ["trace", "cors", "catch-panic"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+utoipa = { version = "5.5", features = ["axum_extras"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
