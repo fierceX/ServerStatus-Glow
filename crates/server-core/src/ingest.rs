@@ -244,6 +244,17 @@ fn ingest_tx(
         )?;
     }
 
+    // sys_info 不落 stats_raw（Schema v1 无列）：随上报持久化到 hosts.meta_json($.sys_info)，
+    // 快照/运行时长由此恢复；json_set 只写 $.sys_info，不覆盖 labels/location 等。
+    if let Some(si) = &sample.sys_info {
+        let json = serde_json::to_string(si).map_err(|e| ServiceError::internal(format!("sys_info json: {e}")))?;
+        tx.execute(
+            "UPDATE hosts SET meta_json = json_set(COALESCE(meta_json, '{}'), '$.sys_info', json(?1)) \
+             WHERE id = ?2",
+            rusqlite::params![json, host_id],
+        )?;
+    }
+
     // seq_last 推进（条件写：仅当未被并发推进——单 writer 下恒成立）
     let updated = tx.execute(
         "UPDATE host_credentials SET seq_last=?1 WHERE id=?2 AND seq_last=?3",

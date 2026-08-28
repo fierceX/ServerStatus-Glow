@@ -92,7 +92,7 @@ fn history_points_raw(
                 mem_max: None,
                 net_in_delta: None,
                 net_out_delta: None,
-                net_rx_avg: r.get::<_, Option<f64>>(4)?,
+                net_rx_avg: r.get::<_, Option<f64>>(5)?,
                 net_tx_avg: r.get::<_, Option<f64>>(6)?,
                 online_ratio: None,
                 disks: vec![],
@@ -291,13 +291,19 @@ impl QueryService for SqlQueryService {
                 let rows = stmt
                     .query_map([], |r| {
                         let ts: Option<i64> = r.get(7)?;
+                        let meta_str: String = r.get(4)?;
+                        let meta: serde_json::Value = meta_str.parse().unwrap_or(serde_json::Value::Null);
+                        // sys_info 从 hosts.meta_json($.sys_info) 恢复（上报侧持久化）
+                        let sys_info = meta
+                            .get("sys_info")
+                            .and_then(|v| serde_json::from_value::<SysInfoSample>(v.clone()).ok());
                         Ok((
                             HostSnapshot {
                                 host_id: r.get(0)?,
                                 name: r.get(1)?,
                                 alias: r.get(2)?,
                                 group_id: r.get(3)?,
-                                meta: r.get::<_, String>(4)?.parse().unwrap_or(serde_json::Value::Null),
+                                meta,
                                 online: false,
                                 last_seen_ts: ts,
                                 ts,
@@ -322,7 +328,7 @@ impl QueryService for SqlQueryService {
                                 disks: vec![],
                                 net_quality: vec![],
                                 custom: vec![],
-                                sys_info: None,
+                                sys_info,
                                 updated: 0,
                             },
                             ts,

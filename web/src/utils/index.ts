@@ -76,7 +76,14 @@ export function diskUsagePercent(disk: DiskSample) {
   return Math.round((disk.used / disk.total) * 100)
 }
 
-/** 内存/磁盘单位：服务端使用 MB（采集器已换算），视图换算回字节仅供格式化。 */
-export function mbToBytes(mb: number) {
-  return mb * 1024 * 1024
+/** 内存/磁盘单位：服务端 memory 与 swap 字段为 **KB**（采集器 bytes/1024）；换算成字节仅供格式化。 */
+export function kbToBytes(kb: number) {
+  return kb * 1024
+}
+
+/** 数值显示格式化（f64 直出太丑）。 */
+export function fmtNum(v: number | null | undefined, digits = 1): string {
+  if (v === null || v === undefined || !Number.isFinite(v))
+    return '0'
+  return v.toFixed(digits)
 }

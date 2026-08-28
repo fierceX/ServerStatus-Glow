@@ -60,23 +60,23 @@
         无数据
       </Bandage>
       <Bandage v-if="server.load_1 !== null && server.load_1 !== undefined">
-        {{ server.load_1 }}
+        {{ fmtNum(server.load_1, 2) }}
       </Bandage>
       <Bandage v-if="server.load_5 !== null && server.load_5 !== undefined">
-        {{ server.load_5 }}
+        {{ fmtNum(server.load_5, 2) }}
       </Bandage>
       <Bandage v-if="server.load_15 !== null && server.load_15 !== undefined">
-        {{ server.load_15 }}
+        {{ fmtNum(server.load_15, 2) }}
       </Bandage>
     </div>
     <div v-if="server.cpu !== null && server.cpu !== undefined" class="flex items-center gap-2">
       CPU
       <Progress
         :value="server.cpu ?? 0" :max="100"
-        :text="`${server.cpu}%`"
+        :text="`${fmtNum(server.cpu, 1)}%`"
         class="flex-1"
       >
-        {{ server.cpu }}%
+        {{ fmtNum(server.cpu, 1) }}%
       </Progress>
     </div>
     <div v-if="server.memory_total !== null && server.memory_total !== undefined" class="flex items-center gap-2">
@@ -85,7 +85,7 @@
         :value="server.memory_used ?? 0" :max="server.memory_total ?? 0"
         class="flex-1"
       >
-        {{ formatBytes(mbToBytes(server.memory_used!)) }} / {{ formatBytes(mbToBytes(server.memory_total)) }}
+        {{ formatBytes(kbToBytes(server.memory_used ?? 0)) }} / {{ formatBytes(kbToBytes(server.memory_total)) }}
       </Progress>
     </div>
     <StatusChart
@@ -148,7 +148,7 @@
     <div v-if="server.swap_total !== null && server.swap_total !== undefined && server.swap_total > 0 && !compactMode">
       SWAP
       <Bandage>
-        {{ formatBytes(mbToBytes(server.swap_used!)) }} / {{ formatBytes(mbToBytes(server.swap_total)) }}
+        {{ formatBytes(kbToBytes(server.swap_used ?? 0)) }} / {{ formatBytes(kbToBytes(server.swap_total)) }}
       </Bandage>
     </div>
     <div
@@ -174,7 +174,7 @@
 <script setup lang="ts">
 // 单一卡片组件：直接消费 API 类型 HostSnapshot（旧 ServerData 适配已删除）。
 import type { HistoryWindow, HostSnapshot } from '@/api/types'
-import { diskUsagePercent, formatBytes, formatTime, hasLoadData, isCountryFlagEmoji, isOnline, locationOf, mbToBytes, osOf, uptimeOf } from '@/utils'
+import { diskUsagePercent, fmtNum, formatBytes, formatTime, hasLoadData, isCountryFlagEmoji, isOnline, kbToBytes, locationOf, osOf, uptimeOf } from '@/utils'
 
 const props = defineProps<{
   server: HostSnapshot
@@ -195,7 +195,13 @@ function toPoints(pick: (p: HistoryWindow['points'][number]) => number | null | 
 }
 
 const formattedCpuHistory = computed(() => toPoints(p => p.cpu_avg))
-const formattedMemoryHistory = computed(() => toPoints(p => (p.mem_avg != null ? mbToBytes(p.mem_avg) : null)))
+// 内存以当前快照 memory_total 归一化为 %，与 CPU % 共用同一条 0-100 轴（避免双单位 Y 轴）
+const formattedMemoryHistory = computed(() => {
+  const total = props.server.memory_total
+  if (!total)
+    return []
+  return toPoints(p => (p.mem_avg != null ? (p.mem_avg / total) * 100 : null))
+})
 const formattedNetworkUploadHistory = computed(() => toPoints(p => p.net_tx_avg))
 const formattedNetworkDownloadHistory = computed(() => toPoints(p => p.net_rx_avg))
 </script>
