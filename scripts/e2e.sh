@@ -1,0 +1,87 @@
+#!/bin/sh
+# 端到端测试（M0-M2）：启动 → healthz/openapi → 注册 → 采集上报 → 数据可见 →
+# history/export → admin JWT → internal 守卫 → 错误路径 → SPA
+set -eu
+DIR=$(mktemp -d)
+PORT=18100
+BASE="http://127.0.0.1:$PORT"
+PASS=0; FAIL=0
+ok()   { echo "PASS  $1"; PASS=$((PASS+1)); }
+bad()  { echo "FAIL  $1"; FAIL=$((FAIL+1)); }
+trap 'kill $SPID $CPID 2>/dev/null || true; rm -rf "$DIR"' EXIT
+
+cat > "$DIR/config.toml" <<EOF
+http_addr = "127.0.0.1:$PORT"
+db_path = "stats.db"
+registration_codes = ["e2e-code"]
+internal_token = "it-token"
+EOF
+
+SSR_MASTER_KEY=e2e-master SSR_ADMIN_PASS=testpass SSR_JWT_SECRET=testjwt \
+  ./target/debug/glow-server --config "$DIR/config.toml" --dev-insecure > "$DIR/server.log" 2>&1 &
+SPID=$!
+sleep 1
+
+# 1) healthz
+curl -fsS "$BASE/healthz" | grep -q '"ok":true' && ok "healthz" || bad "healthz"
+
+# 2) openapi.json
+curl -fsS "$BASE/openapi.json" | grep -q '"/api/v1/status"' && ok "openapi.json" || bad "openapi.json"
+
+# 3) 注册
+REG=$(curl -fsS -X POST "$BASE/api/v1/register" -H 'content-type: application/json' -d '{"code":"e2e-code","name":"e2e-host"}')
+HOST=$(echo "$REG" | sed -E 's/.*"host_id":"([^"]+)".*/\1/')
+KEY=$(echo "$REG" | sed -E 's/.*"key_id":"([^"]+)".*/\1/')
+SEC=$(echo "$REG" | sed -E 's/.*"secret":"([^"]+)".*/\1/')
+[ -n "$HOST" ] && [ -n "$KEY" ] && [ -n "$SEC" ] && ok "register ($HOST/$KEY)" || bad "register"
+
+# 4) 采集上报 5s
+./target/debug/glow-collector --addr "$BASE/report" --token "$HOST:$KEY:$SEC" --interval 1 --config "$DIR/client.toml" > "$DIR/collector.log" 2>&1 &
+CPID=$!
+
+# 5) 等待数据可见（cpu 非空 & online），最多 15s
+SEEN=""
+for i in $(seq 1 30); do
+  STATUS=$(curl -fsS "$BASE/api/v1/status" || true)
+  if echo "$STATUS" | grep -qE '"cpu":[0-9]' && echo "$STATUS" | grep -q '"online":true'; then
+    SEEN="$STATUS"; break
+  fi
+  sleep 0.5
+done
+if [ -n "$SEEN" ]; then ok "status shows live data (cpu+online)"; else bad "status shows live data"; fi
+
+# 6) history（raw 点）
+H=$(curl -fsS "$BASE/api/v1/history?host=$HOST&start=$(($(date +%s)-120))&end=$(date +%s)&limit=50")
+echo "$H" | grep -q '"points"' && echo "$H" | grep -qE '"ts":[0-9]' && ok "history raw points" || bad "history raw points"
+
+# 7) export csv
+C=$(curl -fsS "$BASE/api/v1/export?host=$HOST&start=$(($(date +%s)-120))&end=$(date +%s)")
+echo "$C" | grep -q '^host,ts,cpu_avg' && ok "export csv header" || bad "export csv header"
+
+# 8) admin auth + JWT 守卫
+T=$(curl -fsS -X POST "$BASE/api/v1/admin/auth" -H 'content-type: application/json' -d '{"username":"admin","password":"testpass"}' | sed -E 's/.*"token":"([^"]+)".*/\1/')
+[ -n "$T" ] && curl -fsS "$BASE/api/v1/admin/hosts" -H "Authorization: Bearer $T" | grep -q "$HOST" && ok "admin jwt -> hosts" || bad "admin jwt -> hosts"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/admin/hosts")
+[ "$CODE" = "401" ] && ok "admin guard 401 without token" || bad "admin guard 401 (got $CODE)"
+
+# 9) internal 守卫
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/internal/status")
+[ "$CODE" = "401" ] && ok "internal guard 401 without token" || bad "internal guard 401 (got $CODE)"
+curl -fsS "$BASE/internal/status" -H 'x-service-token: it-token' | grep -q '"servers"' && ok "internal with token" || bad "internal with token"
+
+# 10) 错误路径：缺头 / 坏体 / 415
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/report" -H 'content-type: application/x-protobuf' --data-binary 'garbage')
+[ "$CODE" = "400" ] && ok "report garbage body -> 400" || bad "report garbage -> 400 (got $CODE)"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/report" -H 'content-type: text/plain' --data-binary 'x')
+[ "$CODE" = "415" ] && ok "report wrong content-type -> 415" || bad "report 415 (got $CODE)"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/report" -H 'content-type: application/x-protobuf' --data-binary 'garbage' -H "x-host-id: $HOST" -H "x-key-id: $KEY" -H 'x-timestamp: 1' -H 'x-seq: 9' -H 'x-signature: aa')
+[ "$CODE" = "400" ] && ok "report malformed -> 400" || bad "report malformed 400 (got $CODE)"
+
+# 11) SPA
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")
+[ "$CODE" = "200" ] && ok "spa root 200" || bad "spa root (got $CODE)"
+
+kill $CPID 2>/dev/null || true
+echo "----------------------------------------"
+echo "E2E: $PASS passed, $FAIL failed"
+[ "$FAIL" = "0" ]

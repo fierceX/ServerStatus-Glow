@@ -19,7 +19,7 @@ futures-util = { version = "0.3", default-features = false }
 glow-protocol = { path = "../protocol" }
 glow-server-core = { path = "../server-core" }
 anyhow = "1.0"
-jsonwebtoken = "11.0"
+jsonwebtoken = { version = "11.0", features = ["rust_crypto"] }
 mime_guess = "2"
 prost = "0.14"
 rusqlite = "0.40"

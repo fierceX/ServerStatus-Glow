@@ -80,12 +80,12 @@ async fn main() -> Result<()> {
         cfg.save(&cli.config)?;
     }
 
-    let transport = Transport::new(
+    let mut transport = Transport::new(
         &cfg.addr,
         &cfg.host_id,
         &cfg.key_id,
         &cfg.secret,
-        &cfg.state_path(&cli.config),
+        &cfg.state_path(&cfg.host_id, &cli.config),
         cfg.debug,
     )?;
 

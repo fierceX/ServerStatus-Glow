@@ -18,6 +18,7 @@ pub struct Transport {
     key_id: String,
     secret_hex: String,
     state_path: PathBuf,
+    gap_strikes: u32,
 }
 
 /// 序号持久化文件：{ "seq": N }
@@ -51,6 +52,7 @@ impl Transport {
             key_id: key_id.to_string(),
             secret_hex: secret_hex.to_string(),
             state_path: state_path.to_path_buf(),
+            gap_strikes: 0,
         })
     }
 
@@ -104,7 +106,7 @@ impl Transport {
 
     /// 上报一个样本。返回 Ok(()) 当且仅当服务器 204（Accept/Replay 幂等）。
     /// seq 递增策略：204 → +1；400（缺口/超时）→ 保持原 seq 重试；401 → 终止（凭证失效）。
-    pub async fn send(&self, mut req: ReportRequest, rng: &mut u64) -> Result<bool> {
+    pub async fn send(&mut self, mut req: ReportRequest, rng: &mut u64) -> Result<bool> {
         let seq = self.load_seq() + 1;
         req.seq = seq;
         req.ts = crate::probe::now_secs();
@@ -134,6 +136,17 @@ impl Transport {
             }
             Ok(r) if r.status().as_u16() == 400 => {
                 // 缺口/超时：保持该 seq，下次重试（严格递增策略）
+                let text = r.text().await.unwrap_or_default();
+                if text.contains("sequence gap") {
+                    self.gap_strikes += 1;
+                    if self.gap_strikes >= 3 {
+                        // 自愈：本地状态与服务器不一致（旧 state/库重置）→ 重置后从 seq=1 追补；
+                        // 已确认序号由服务端 Replay 幂等吞噬，最终收敛。
+                        tracing::warn!("persistent gap: resetting local seq state");
+                        self.save_seq(0);
+                        self.gap_strikes = 0;
+                    }
+                }
                 tracing::warn!(status = 400, seq, "gap or bad request; will retry same seq");
                 Ok(false)
             }

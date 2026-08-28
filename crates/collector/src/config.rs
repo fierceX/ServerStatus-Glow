@@ -124,7 +124,14 @@ impl ClientConfig {
         Ok(())
     }
 
-    pub fn state_path(&self, config_path: &Path) -> PathBuf {
-        config_path.with_extension("state")
+    /// seq 状态文件按 host 隔离（多主机同目录不互相踩踏）。
+    pub fn state_path(&self, host_id: &str, config_path: &Path) -> PathBuf {
+        let dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .join("client_state");
+        let stem = config_path.file_stem().and_then(|s| s.to_str()).unwrap_or("client");
+        dir.join(format!("{host_id}_{stem}.state"))
     }
 }
