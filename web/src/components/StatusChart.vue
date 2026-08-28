@@ -51,30 +51,31 @@ watch(() => props.data, () => {
         type: 'line',
         showSymbol: false,
         lineStyle: {
-          color: item.color
+          color: item.color,
         },
         itemStyle: {
-          color: item.color
-        }
-      }))
+          color: item.color,
+        },
+      })),
     })
-  } else {
+  }
+  else {
     // 单数据序列模式（保持向后兼容）
     chartRef.value?.setOption({
       series: [{
         data: props.data,
         type: 'line',
         showSymbol: false,
-      }]
+      }],
     })
   }
 })
 
 const option: EChartsOption = {
   grid: {
-    left: 65,    // 增加左侧边距，给刻度值留出足够空间
+    left: 65, // 增加左侧边距，给刻度值留出足够空间
     right: 20,
-    top: 25,     // 增加顶部边距，为图例留出空间
+    top: 25, // 增加顶部边距，为图例留出空间
     bottom: 20,
   },
   tooltip: {
@@ -83,8 +84,8 @@ const option: EChartsOption = {
       if (Array.isArray(params)) {
         const time = formatTime(params[0].value[0])
         const items = params.map((param: any) => {
-          const value = props.format 
-            ? props.format(param.value[1], 1) 
+          const value = props.format
+            ? props.format(param.value[1], 1)
             : `${param.value[1]}%`
           return `${param.marker} ${param.seriesName}: ${value}`
         }).join('<br/>')
@@ -122,22 +123,22 @@ const option: EChartsOption = {
   },
   series: Array.isArray(props.data) && props.data[0]?.name
     ? props.data.map(item => ({
-        name: item.name,
-        data: item.data,
-        type: 'line',
-        showSymbol: false,
-        lineStyle: {
-          color: item.color
-        },
-        itemStyle: {
-          color: item.color
-        }
-      }))
+      name: item.name,
+      data: item.data,
+      type: 'line',
+      showSymbol: false,
+      lineStyle: {
+        color: item.color,
+      },
+      itemStyle: {
+        color: item.color,
+      },
+    }))
     : [{
         data: props.data,
         type: 'line',
         showSymbol: false,
-      }]
+      }],
 }
 
 function formatTime(time: number) {

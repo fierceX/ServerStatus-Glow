@@ -6,7 +6,7 @@ trap 'kill $PID 2>/dev/null || true; rm -rf "$DIR"' EXIT
 export SSR_MASTER_KEY=smoke-master-key
 cat > "$DIR/config.toml" <<'EOF'
 http_addr = "127.0.0.1:18080"
-db_path = "stats.db"
+db_path = "$DIR/stats.db"
 registration_codes = ["smoke-code"]
 EOF
 ./target/debug/glow-server --config "$DIR/config.toml" --dev-insecure > "$DIR/server.log" 2>&1 &

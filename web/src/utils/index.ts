@@ -1,12 +1,13 @@
-import type { ServerData } from '@/types'
+// 视图工具：只依赖 API 类型（HostSnapshot 为单一事实源；移除旧 ServerData 适配层）。
+import type { DiskSample, HostSnapshot } from '@/api/types'
 
 export function formatBytes(bytes: number, decimals = 2) {
-  if (bytes === 0)
+  if (!Number.isFinite(bytes) || bytes < 0)
     return '0 B'
   const k = 1024
   const dm = decimals < 0 ? 0 : decimals
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB', 'EB', 'ZB', 'YB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
   return `${Number.parseFloat((bytes / k ** i).toFixed(dm))} ${sizes[i]}`
 }
 
@@ -21,8 +22,8 @@ export function formatTime(seconds: number) {
   return `${year}/${month}/${day} ${hour}:${minute}:${second}`
 }
 
-export function isOnline(server: ServerData) {
-  return server.online4 || server.online6
+export function isOnline(server: HostSnapshot) {
+  return server.online === true
 }
 
 export function isCountryFlagEmoji(text: string) {
@@ -30,23 +31,52 @@ export function isCountryFlagEmoji(text: string) {
   return regex.test(text)
 }
 
-export function hasLoadData(server: ServerData) {
-  return server.load === undefined
-    && server.load_1 === undefined
-    && server.load_5 === undefined
-    && server.load_15 === undefined
+export function hasLoadData(server: HostSnapshot) {
+  return server.load_1 === null
+    && server.load_5 === null
+    && server.load_15 === null
 }
 
-export function parseLabels(labelsString: string | undefined) {
-  if (labelsString === undefined)
-    return {}
-  const list = labelsString.split(';')
-  const result: { [key: string]: string } = {}
-  list.forEach((item) => {
-    if (item === '')
-      return
-    const [key, value] = item.split('=')
-    result[key] = value
-  })
-  return result
+/** meta.labels → { k: v }（服务端 meta_json 新鲜度由注册/种子保证） */
+export function labelsOf(server: HostSnapshot): Record<string, string> {
+  const labels = (server.meta as Record<string, unknown>)?.labels ?? {}
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(labels as Record<string, unknown>))
+    out[k] = String(v)
+  return out
+}
+
+export function locationOf(server: HostSnapshot): string {
+  return String((server.meta as Record<string, unknown>)?.location ?? '')
+}
+
+export function osOf(server: HostSnapshot): string {
+  return labelsOf(server).os ?? ''
+}
+
+/** 运行时长（由 sys_info.boot_time 计算；无数据返回 '—'） */
+export function uptimeOf(server: HostSnapshot): string {
+  const boot = server.sys_info?.boot_time
+  if (!boot)
+    return '—'
+  const secs = Math.max(Math.floor(Date.now() / 1000) - boot, 0)
+  const d = Math.floor(secs / 86400)
+  const h = Math.floor((secs % 86400) / 3600)
+  const m = Math.floor((secs % 3600) / 60)
+  if (d > 0)
+    return `${d}d${h}h`
+  if (h > 0)
+    return `${h}h${m}m`
+  return `${m}m`
+}
+
+export function diskUsagePercent(disk: DiskSample) {
+  if (!disk.total)
+    return 0
+  return Math.round((disk.used / disk.total) * 100)
+}
+
+/** 内存/磁盘单位：服务端使用 MB（采集器已换算），视图换算回字节仅供格式化。 */
+export function mbToBytes(mb: number) {
+  return mb * 1024 * 1024
 }

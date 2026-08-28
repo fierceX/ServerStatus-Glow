@@ -12,7 +12,7 @@ trap 'kill $SPID $CPID 2>/dev/null || true; rm -rf "$DIR"' EXIT
 
 cat > "$DIR/config.toml" <<EOF
 http_addr = "127.0.0.1:$PORT"
-db_path = "stats.db"
+db_path = "$DIR/stats.db"
 registration_codes = ["e2e-code"]
 internal_token = "it-token"
 EOF

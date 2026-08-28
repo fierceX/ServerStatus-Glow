@@ -155,6 +155,29 @@ fn ingest_tx(
     // host_id: name → hosts.id（FK 依赖）
     let host_id: i64 = tx.query_row("SELECT id FROM hosts WHERE name=?1", [host_name], |r| r.get(0))?;
 
+    // 唯一索引 (host_id, seq) 是**主机级**的（Schema v1 契约），而 seq_last 按**凭证**记录：
+    // 同一主机轮换 key 后从 1 重发时可能撞上旧 key 已占用序号（不同 ts）。
+    // 单 writer 串行下：若序号已被占用，按幂等（Replay）确认，并把当前凭证 seq_last 推进到该序号，
+    // 客户端继续 seq+1 直到追上旧 key 的最大序号（收敛，不 500）。
+    let seq_occupied: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM stats_raw WHERE host_id=?1 AND seq=?2",
+            rusqlite::params![host_id, sample.seq as i64],
+            |r| r.get::<_, i64>(0),
+        )
+        .ok();
+    if seq_occupied.is_some() {
+        // 直接跳到主机已占用的最大序号（轮换收敛，客户端仅需 1-2 轮追补）
+        tx.execute(
+            "UPDATE host_credentials SET seq_last = \
+             (SELECT COALESCE(MAX(seq), 0) FROM stats_raw WHERE host_id=?1) \
+             WHERE id=?2",
+            rusqlite::params![host_id, cred_id],
+        )?;
+        tx.commit()?;
+        return Ok(Ack::Ingest(IngestVerdict::Replay));
+    }
+
     tx.execute(
         "INSERT INTO stats_raw(host_id, ts, seq, cpu, load_1, load_5, load_15,
              memory_total, memory_used, swap_total, swap_used,

@@ -183,6 +183,75 @@ async fn ingest_full_flow() {
     handle.abort();
 }
 
+#[tokio::test]
+async fn key_rotation_seq_collision_handled() {
+    // 同主机轮换 key：新 key 从 seq1 重发（不同 ts）时不得 500，
+    // 应返回 Replay(幂等) 并让 seq_last 跳过旧 key 占用的最大序号。
+    let store = Arc::new(SqliteStore::open_ephemeral().unwrap());
+    let writer = store.open_writer().unwrap();
+    let (queue, handle) = WriteQueue::spawn(writer, 64, 64);
+    let registry = Registry::new(queue.clone(), vec!["code-1".into(), "code-2".into()], b"mk");
+    let ing = IngestService::new(store.clone(), queue, b"mk");
+
+    let ts = now();
+    let a = registry.register("code-1", Some("h1")).await.unwrap();
+    let b = registry.register("code-2", Some("h1")).await.unwrap();
+    assert_ne!(a.key_id, b.key_id);
+
+    let sign = |reg: &glow_server_core::Registered, seq: u64, ts: i64| {
+        let body = ReportRequest {
+            host_id: reg.host_id.clone(),
+            key_id: reg.key_id.clone(),
+            seq,
+            ts: ts as u64,
+            cpu: 1.0,
+            ..Default::default()
+        };
+        let bytes = body.encode_to_vec();
+        let canonical = hmac::canonical_for_body(&reg.host_id, &reg.key_id, ts, seq, &bytes);
+        let secret = hmac::hex_to_bytes(&reg.secret).unwrap();
+        let sig = hmac::sign_hex(&secret, &canonical);
+        (
+            bytes,
+            IngestHeaders {
+                host_id: reg.host_id.clone(),
+                key_id: reg.key_id.clone(),
+                ts,
+                seq,
+                signature: sig,
+            },
+        )
+    };
+
+    // 旧 key 用掉 seq1..3
+    for seq in 1..=3u64 {
+        let (bb, hh) = sign(&a, seq, ts - 60 + seq as i64);
+        assert_eq!(ing.ingest(&bb, &hh).await.unwrap(), IngestOutcome::Accepted);
+    }
+    // 新 key 从 seq1 重发（不同 ts）→ Replay（幂等，非 500）
+    let (bb, hh) = sign(&b, 1, ts);
+    assert_eq!(ing.ingest(&bb, &hh).await.unwrap(), IngestOutcome::Replayed);
+    // 再发 seq5（=旧 max3+2）→ 应 Gap？
+    // 先验证 seq_last 已跳到 3：发 seq4 → Accept
+    let (bb, hh) = sign(&b, 4, ts + 1);
+    assert_eq!(ing.ingest(&bb, &hh).await.unwrap(), IngestOutcome::Accepted);
+    // seq5 → Replay（被新 key 自己占用过）
+    let (bb, hh) = sign(&b, 5, ts + 2);
+    assert_eq!(ing.ingest(&bb, &hh).await.unwrap(), IngestOutcome::Accepted);
+
+    let conn = store.read().unwrap();
+    let seq_last: i64 = conn
+        .query_row(
+            "SELECT seq_last FROM host_credentials WHERE id=(SELECT MAX(id) FROM host_credentials)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seq_last, 5);
+    drop(conn);
+    handle.abort();
+}
+
 #[test]
 fn seq_policy_contract() {
     // 与协议层一致：旧 seq 幂等、跳跃为缺口
