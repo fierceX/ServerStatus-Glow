@@ -158,13 +158,25 @@ async function refreshHistory() {
 
 let historyTimer: ReturnType<typeof setInterval> | undefined
 
-onMounted(() => {
-  start()
-  // 历史曲线每 30s 刷新一次，保证曲线随时间推进（不止 mount 时拉一次）
+// 历史曲线刷新频率：实时(10m, Raw) 5s；其他范围 30s；切换范围时按档位重启
+function scheduleHistoryTimer() {
+  if (historyTimer)
+    clearInterval(historyTimer)
+  const ms = settings.value.historyTimeRange === '10m' ? 5000 : 30_000
   historyTimer = setInterval(() => {
     if (servers.value.length > 0)
       refreshHistory().catch(() => {})
-  }, 30_000)
+  }, ms)
+}
+
+watch(() => settings.value.historyTimeRange, () => {
+  refreshHistory().catch(() => {})
+  scheduleHistoryTimer()
+})
+
+onMounted(() => {
+  start()
+  scheduleHistoryTimer()
 })
 
 onBeforeUnmount(() => {

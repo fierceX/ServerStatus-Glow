@@ -232,6 +232,43 @@ fn tupd() -> (u32, u32, u32, u32) {
         }
         (t, u, procs, threads)
     }
+    #[cfg(target_os = "macos")]
+    {
+        // macOS：netstat 解析连接数；ps 统计进程/线程（每采集周期运行 3 个命令，与旧版客户端一致）
+        let netstat = std::process::Command::new("netstat")
+            .args(["-an"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let tcp = netstat.lines().filter(|l| l.contains("ESTABLISHED")).count() as u32;
+        let udp = netstat
+            .lines()
+            .filter(|l| l.starts_with("udp4") || l.starts_with("udp6"))
+            .count() as u32;
+        let procs = std::process::Command::new("ps")
+            .args(["-ax", "-o", "pid="])
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count() as u32
+            })
+            .unwrap_or(0);
+        let threads = std::process::Command::new("ps")
+            .args(["-axM"])
+            .output()
+            .map(|o| {
+                // 每线程一行 + 表头
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+                    .saturating_sub(1) as u32
+            })
+            .unwrap_or(0);
+        (tcp, udp, procs, threads)
+    }
     #[cfg(target_os = "freebsd")]
     {
         let tcp = std::process::Command::new("netstat")
@@ -251,7 +288,7 @@ fn tupd() -> (u32, u32, u32, u32) {
             .unwrap_or(0);
         (tcp, 0, ps, ps)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     {
         (0, 0, 0, 0)
     }
