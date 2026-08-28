@@ -9,3 +9,4 @@ client.toml
 client.state*
 dist.tgz
 .DS_Store
+.server_status_sys_id
