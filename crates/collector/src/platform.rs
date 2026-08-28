@@ -150,7 +150,10 @@ impl Collector {
         };
         self.last_net = (total_in, total_out);
 
-        let (tcp, udp, process, thread) = tupd();
+        // 进程数：sysinfo 库内刷新（无子进程）
+        self.sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        let proc_count = self.sys.processes().len() as u32;
+        let (tcp, udp, process, thread) = tupd(proc_count);
 
         let sys_info = if sys_info_include {
             Some(SysInfo {
@@ -202,7 +205,13 @@ impl Collector {
 }
 
 /// 连接数/进程数/线程数（设计 §10：修复线程数 = 真实线程）。
-fn tupd() -> (u32, u32, u32, u32) {
+/// 平台策略：
+/// - linux：/proc 文件解析（进程内读文件，无子进程）
+/// - macOS：netstat2（libproc 系统调用，无子进程）+ sysctl(kern.num_threads)；进程数由 sysinfo 传入
+///   - netstat2 按进程 fd 枚举 socket：以 root 运行时可全量；非 root 仅统计可见进程（语义差异）
+///   - kern.num_threads 为含内核线程的总线程数（旧 ps -axM 仅用户态）
+/// - FreeBSD：netstat2 不支持，保留传统命令（边缘平台，逐周期开销可接受）
+fn tupd(proc_count: u32) -> (u32, u32, u32, u32) {
     #[cfg(target_os = "linux")]
     {
         let t = std::fs::read_to_string("/proc/net/tcp")
@@ -211,7 +220,6 @@ fn tupd() -> (u32, u32, u32, u32) {
         let u = std::fs::read_to_string("/proc/net/udp")
             .map(|s| s.lines().count().saturating_sub(1) as u32)
             .unwrap_or(0);
-        let mut procs = 0_u32;
         let mut threads = 0_u32;
         if let Ok(entries) = std::fs::read_dir("/proc") {
             for entry in entries.flatten() {
@@ -219,7 +227,6 @@ fn tupd() -> (u32, u32, u32, u32) {
                     continue;
                 };
                 if name.chars().all(|c| c.is_ascii_digit()) {
-                    procs += 1;
                     if let Ok(st) = std::fs::read_to_string(format!("/proc/{name}/status")) {
                         if let Some(line) = st.lines().find(|l| l.starts_with("Threads:")) {
                             if let Some(n) = line.split_whitespace().nth(1).and_then(|v| v.parse::<u32>().ok()) {
@@ -230,44 +237,27 @@ fn tupd() -> (u32, u32, u32, u32) {
                 }
             }
         }
-        (t, u, procs, threads)
+        (t, u, proc_count, threads)
     }
     #[cfg(target_os = "macos")]
     {
-        // macOS：netstat 解析连接数；ps 统计进程/线程（每采集周期运行 3 个命令，与旧版客户端一致）
-        let netstat = std::process::Command::new("netstat")
-            .args(["-an"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default();
-        let tcp = netstat.lines().filter(|l| l.contains("ESTABLISHED")).count() as u32;
-        let udp = netstat
-            .lines()
-            .filter(|l| l.starts_with("udp4") || l.starts_with("udp6"))
-            .count() as u32;
-        let procs = std::process::Command::new("ps")
-            .args(["-ax", "-o", "pid="])
-            .output()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count() as u32
-            })
-            .unwrap_or(0);
-        let threads = std::process::Command::new("ps")
-            .args(["-axM"])
-            .output()
-            .map(|o| {
-                // 每线程一行 + 表头
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count()
-                    .saturating_sub(1) as u32
-            })
-            .unwrap_or(0);
-        (tcp, udp, procs, threads)
+        use netstat2::{iterate_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState};
+
+        let mut tcp = 0_u32;
+        let mut udp = 0_u32;
+        if let Ok(sockets) = iterate_sockets_info(AddressFamilyFlags::all(), ProtocolFlags::all()) {
+            for s in sockets.flatten() {
+                match s.protocol_socket_info {
+                    ProtocolSocketInfo::Tcp(t) => {
+                        if t.state == TcpState::Established {
+                            tcp += 1;
+                        }
+                    }
+                    ProtocolSocketInfo::Udp(_) => udp += 1,
+                }
+            }
+        }
+        (tcp, udp, proc_count, mac_threads())
     }
     #[cfg(target_os = "freebsd")]
     {
@@ -290,6 +280,30 @@ fn tupd() -> (u32, u32, u32, u32) {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     {
-        (0, 0, 0, 0)
+        (0, 0, proc_count, 0)
+    }
+}
+
+/// macOS 线程数：sysctlbyname("kern.num_threads") 单次系统调用（无子进程、无 fork/exec）。
+/// 注意：该键在 macOS 只有名称形式（无旧式 MIB；KERN_NUM_THREADS 是 FreeBSD 的），
+/// 返回含内核线程的总线程数（旧 `ps -axM` 只数用户态，二者量级不同属预期）。
+#[cfg(target_os = "macos")]
+fn mac_threads() -> u32 {
+    let name = c"kern.num_threads";
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::size_t;
+    let ret = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            &mut value as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret == 0 && value > 0 {
+        value as u32
+    } else {
+        0
     }
 }
