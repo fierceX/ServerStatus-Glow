@@ -455,35 +455,64 @@ async fn openapi() -> Response {
 }
 
 // ---------- static SPA ----------
+// 运行时发现（编译期不依赖 web/dist，`cargo build` 立即可用）：
+// 查找顺序 GLOW_STATIC_DIR 环境变量 → 可执行文件相对路径 → CWD → 系统路径；
+// 均无 dist 时回退到内置最小页面（提示 `pnpm build`）。
 
-#[derive(rust_embed::RustEmbed)]
-#[folder = "../../web/dist/"]
-struct Static;
+const FALLBACK_HTML: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../web/static-fallback/index.html"
+));
+
+fn static_root() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("GLOW_STATIC_DIR") {
+        candidates.push(std::path::PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // target/debug/ 或 target/release/ 下的可执行文件 → 仓库根
+            candidates.push(dir.join("../../web/dist"));
+            candidates.push(dir.join("../../../../web/dist"));
+        }
+    }
+    candidates.push(std::path::PathBuf::from("web/dist"));
+    candidates.push(std::path::PathBuf::from("/usr/share/glow/web"));
+    candidates.into_iter().find(|p| p.join("index.html").is_file())
+}
 
 async fn static_handler(uri: axum::http::Uri) -> Response {
     let path = uri.path().trim_start_matches('/');
     let path = if path.is_empty() { "index.html" } else { path };
-    if let Some(f) = Static::get(path) {
-        let mime = mime_guess::from_path(path).first_or_octet_stream();
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime.as_ref())
-            .body(Body::from(f.data.into_owned()))
-            .unwrap()
-            .into_response();
+    // 防目录穿越
+    if path.contains("..") {
+        return (StatusCode::BAD_REQUEST, "bad path").into_response();
     }
-    // SPA fallback
-    if let Some(f) = Static::get("index.html") {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .body(Body::from(f.data.into_owned()))
-            .unwrap()
-            .into_response();
+    if let Some(root) = static_root() {
+        let full = root.join(path);
+        if let Ok(data) = std::fs::read(&full) {
+            let mime = mime_guess::from_path(&full).first_or_octet_stream();
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, mime.as_ref())
+                .body(Body::from(data))
+                .unwrap()
+                .into_response();
+        }
+        // SPA fallback：未命中路由回退 index.html
+        if let Ok(data) = std::fs::read(root.join("index.html")) {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+                .body(Body::from(data))
+                .unwrap()
+                .into_response();
+        }
     }
-    (
-        StatusCode::NOT_FOUND,
-        "web/dist not built (run `pnpm build`)".to_string(),
-    )
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(Body::from(FALLBACK_HTML))
+        .unwrap()
         .into_response()
 }
