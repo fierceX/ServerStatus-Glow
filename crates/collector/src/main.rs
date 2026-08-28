@@ -61,6 +61,7 @@ async fn main() -> Result<()> {
         cli.online,
         cli.lite,
         cli.debug,
+        cli.register_code.as_deref(),
         &cli.config,
     )?;
 
@@ -77,6 +78,8 @@ async fn main() -> Result<()> {
         cfg.host_id = host_id;
         cfg.key_id = key_id;
         cfg.secret = secret;
+        // 注册码已消费：不再持久化，避免下次启动重复注册（401）
+        cfg.register_code = None;
         cfg.save(&cli.config)?;
     }
 

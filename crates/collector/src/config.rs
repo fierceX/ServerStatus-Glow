@@ -68,7 +68,8 @@ impl ClientConfig {
         Ok(())
     }
 
-    /// 应用 CLI 覆盖（仅可覆盖项）。
+    /// 应用 CLI 覆盖（仅可覆盖项）。`register_code` 来自 CLI（可无）：
+    /// 已提供注册码时允许暂时缺少凭证（注册成功后写回 client.toml）。
     #[allow(clippy::too_many_arguments)]
     pub fn apply_overrides(
         &mut self,
@@ -80,6 +81,7 @@ impl ClientConfig {
         online: Option<u8>,
         lite: bool,
         debug: bool,
+        register_code: Option<&str>,
         config_path: &Path,
     ) -> Result<()> {
         if let Some(a) = addr {
@@ -108,8 +110,11 @@ impl ClientConfig {
         }
         self.lite = lite;
         self.debug = debug;
-        if self.host_id.is_empty() || self.key_id.is_empty() || self.secret.is_empty() {
-            // 未配置凭证：打印默认配置文件后退出
+        if (self.host_id.is_empty() || self.key_id.is_empty() || self.secret.is_empty())
+            && register_code.is_none()
+            && self.register_code.is_none()
+        {
+            // 未配置凭证且无注册码：打印示例配置后退出
             let default_path = config_path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())

@@ -2,7 +2,7 @@
 # 分层：本文件 → SSR_* 环境变量 → 同目录 secrets.toml（最高优先）
 # secrets.toml 键：admin_pass / jwt_secret / master_key
 
-http_addr = "0.0.0.0:8080"
+http_addr = "0.0.0.0:8081"
 db_path = "stats.db"
 offline_secs = 60
 read_pool_size = 4
@@ -21,7 +21,7 @@ internal_token = ""
 # master_key = ""
 
 # 一次性注册码（POST /api/v1/register 使用；服务注册并落库）
-registration_codes = []
+registration_codes = ["my-first-code"]
 
 # TOML 启动种子主机（元数据落库；运行期以 DB 为准）
 seed_hosts = [
