@@ -6,8 +6,12 @@ export function usePolling<T>(fetcher: () => Promise<T>, intervalMs: number) {
   const loading = ref(true)
   const error = ref(false)
   let timer: ReturnType<typeof setInterval> | undefined
+  let inFlight = false
 
   async function load() {
+    if (inFlight)
+      return
+    inFlight = true
     try {
       data.value = await fetcher()
       error.value = false
@@ -16,6 +20,7 @@ export function usePolling<T>(fetcher: () => Promise<T>, intervalMs: number) {
       error.value = true
     }
     finally {
+      inFlight = false
       loading.value = false
     }
   }

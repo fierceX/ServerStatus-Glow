@@ -1,5 +1,8 @@
 <template>
-  <VChart ref="chartRef" class="chart" :option="option" :autoresize="true" />
+  <div v-if="!hasData" class="chart-empty text-center text-gray-400 text-xs py-2">
+    暂无趋势数据（未采集或已超出保留期）
+  </div>
+  <VChart v-else ref="chartRef" class="chart" :option="option" :autoresize="true" />
 </template>
 
 <script setup lang="ts">
@@ -40,6 +43,11 @@ type EChartsOption = ComposeOption<
 >
 
 const chartRef = ref<any>()
+const hasData = computed(() => {
+  const d = Array.isArray(props.data) ? props.data : []
+  const first: { data?: unknown[] } | undefined = d[0] as { data?: unknown[] } | undefined
+  return (first?.data?.length ?? 0) > 0
+})
 
 watch(() => props.data, () => {
   if (Array.isArray(props.data) && props.data[0]?.name) {
@@ -154,5 +162,9 @@ function formatTime(time: number) {
 .chart {
   width: 100%;
   height: 100px;
+}
+
+.chart-empty {
+  width: 100%;
 }
 </style>

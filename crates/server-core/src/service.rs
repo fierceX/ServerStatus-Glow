@@ -48,10 +48,8 @@ impl SqlQueryService {
 
     fn auto_granularity(&self, start: i64, end: i64) -> Granularity {
         let range = (end - start).max(1);
-        if range <= 300 {
+        if range <= 1800 {
             Granularity::Raw
-        } else if range <= 1800 {
-            Granularity::Minute
         } else if range <= 7200 {
             Granularity::FiveMin
         } else if range <= 43200 {
@@ -455,10 +453,8 @@ impl QueryService for SqlQueryService {
                 };
                 let gran = q.granularity.unwrap_or_else(|| {
                     let range = (q.end - q.start).max(1);
-                    if range <= 300 {
+                    if range <= 1800 {
                         Granularity::Raw
-                    } else if range <= 1800 {
-                        Granularity::Minute
                     } else if range <= 7200 {
                         Granularity::FiveMin
                     } else if range <= 43200 {

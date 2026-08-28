@@ -93,6 +93,7 @@
 
 <script setup lang="ts">
 // 展示层：单一卡片 ServerCard（grid/list 两种布局）+ usePolling + 类型化 api 层。
+import { onBeforeUnmount } from 'vue'
 import { useLocalStorage, useWindowSize } from '@vueuse/core'
 import { historyApi, statusApi } from './api/endpoints'
 import { usePolling } from './composables/usePolling'
@@ -123,35 +124,52 @@ const servers = computed<HostSnapshot[]>(() => data.value?.servers ?? [])
 
 const historyByHost = ref(new Map<string, HistoryWindow>())
 
-const rangeSecs: Record<string, number> = {
-  '10m': 600,
-  '1h': 3600,
-  '8h': 28800,
-  '12h': 43200,
-  '24h': 86400,
+const rangeSecs: Record<string, { secs: number; granularity: number | null }> = {
+  '10m': { secs: 600, granularity: 1 }, // Raw：5s 采集≈120 点，实时曲线
+  '1h': { secs: 3600, granularity: 300 },
+  '8h': { secs: 28800, granularity: 1800 },
+  '12h': { secs: 43200, granularity: 3600 },
+  '24h': { secs: 86400, granularity: 3600 },
 }
 
 async function refreshHistory() {
-  const secs = rangeSecs[settings.value.historyTimeRange] ?? 600
+  const cfg = rangeSecs[settings.value.historyTimeRange] ?? rangeSecs['10m']
   const end = Math.floor(Date.now() / 1000)
-  const start = end - secs
+  const start = end - cfg.secs
   const map = new Map<string, HistoryWindow>()
   await Promise.all(
     servers.value.map(async (server) => {
       try {
-        map.set(server.name, await historyApi.get({ host: server.name, start, end, granularity: 60, limit: 500 }))
+        map.set(server.name, await historyApi.get({
+          host: server.name,
+          start,
+          end,
+          granularity: cfg.granularity ?? undefined,
+          limit: 800,
+        }))
       }
       catch {
-        map.set(server.name, { granularity: 60, points: [], host: server.name })
+        map.set(server.name, { granularity: cfg.granularity ?? 1, points: [], host: server.name })
       }
     }),
   )
   historyByHost.value = map
 }
 
+let historyTimer: ReturnType<typeof setInterval> | undefined
+
 onMounted(() => {
   start()
-  // 轮询首个快照到达后再拉一次历史（mount 时列表尚为空）
+  // 历史曲线每 30s 刷新一次，保证曲线随时间推进（不止 mount 时拉一次）
+  historyTimer = setInterval(() => {
+    if (servers.value.length > 0)
+      refreshHistory().catch(() => {})
+  }, 30_000)
+})
+
+onBeforeUnmount(() => {
+  if (historyTimer)
+    clearInterval(historyTimer)
 })
 
 watch(() => servers.value.length, (n) => {
