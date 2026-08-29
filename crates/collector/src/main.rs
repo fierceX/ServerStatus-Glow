@@ -114,7 +114,9 @@ async fn main() -> Result<()> {
 
     let mut tick_count: u64 = 0;
     let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+    let target = Duration::from_secs(cfg.interval);
     loop {
+        let started = std::time::Instant::now();
         tick_count += 1;
         let with_sys = !cfg.lite || tick_count % 60 == 1;
 
@@ -157,6 +159,10 @@ async fn main() -> Result<()> {
             o4 = v4;
             o6 = v6;
         }
-        tokio::time::sleep(Duration::from_secs(cfg.interval)).await;
+        // 目标周期补偿：采集/上报耗时不叠加在 interval 上（保证稳定节拍）
+        let elapsed = started.elapsed();
+        if elapsed < target {
+            tokio::time::sleep(target - elapsed).await;
+        }
     }
 }
