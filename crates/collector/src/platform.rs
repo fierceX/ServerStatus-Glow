@@ -25,6 +25,7 @@ pub struct Collector {
     last_cpu: f64,
     last_net: (u64, u64),
     first_net: bool,
+    last_rate_at: Option<std::time::Instant>,
     sys_info: SysSample,
     iface: Vec<String>,
     exclude_iface: Vec<String>,
@@ -82,6 +83,7 @@ impl Collector {
             last_cpu: 0.0,
             last_net: (0, 0),
             first_net: true,
+            last_rate_at: None,
             sys_info,
             iface,
             exclude_iface,
@@ -139,14 +141,20 @@ impl Collector {
             total_in += data.total_received();
             total_out += data.total_transmitted();
         }
+        // 速率 = 字节增量 / 实际经过秒数（此前直接报增量：interval=5 时虚高 5 倍）
+        let dt = self.last_rate_at.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        self.last_rate_at = Some(std::time::Instant::now());
         let (rx, tx) = if self.first_net {
             self.first_net = false;
             (0, 0)
         } else {
-            (
-                total_in.saturating_sub(self.last_net.0),
-                total_out.saturating_sub(self.last_net.1),
-            )
+            let d_in = total_in.saturating_sub(self.last_net.0);
+            let d_out = total_out.saturating_sub(self.last_net.1);
+            if dt > 0.0 {
+                ((d_in as f64 / dt) as u64, (d_out as f64 / dt) as u64)
+            } else {
+                (0, 0)
+            }
         };
         self.last_net = (total_in, total_out);
 

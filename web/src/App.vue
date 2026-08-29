@@ -162,7 +162,7 @@ let historyTimer: ReturnType<typeof setInterval> | undefined
 function scheduleHistoryTimer() {
   if (historyTimer)
     clearInterval(historyTimer)
-  const ms = settings.value.historyTimeRange === '10m' ? 5000 : 30_000
+  const ms = settings.value.historyTimeRange === '10m' ? 2000 : 30_000
   historyTimer = setInterval(() => {
     if (servers.value.length > 0)
       refreshHistory().catch(() => {})
