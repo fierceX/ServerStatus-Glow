@@ -1,4 +1,4 @@
-.PHONY: build test check fmt clippy web web-build clean run smoke openapi cross
+.PHONY: build test check fmt clippy web web-build clean run smoke openapi cross release-assets
 
 build:
 	cargo build --release
@@ -39,6 +39,10 @@ openapi:
 
 cross:
 	./scripts/build-targets.sh
+
+release-assets:
+	./scripts/build-targets.sh
+	./scripts/package-release.sh
 
 clean:
 	cargo clean
