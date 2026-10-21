@@ -1,7 +1,9 @@
 //! 平台采集（设计 §10）：`Collector` trait；sysinfo 0.39 跨平台（linux/macos/freebsd/windows），
 //! TUPD 修正（Linux 真实线程数 /proc/<pid>/status 聚合；FreeBSD netstat|ps；其余 0）。
 
+#[cfg(not(target_os = "freebsd"))]
 use glow_protocol::pb::{DiskInfo, ReportRequest, SysInfo};
+#[cfg(not(target_os = "freebsd"))]
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Default)]
@@ -17,7 +19,9 @@ pub struct SysSample {
     pub boot_time: u64,
 }
 
-/// 平台采样器：持有跨采样状态（CPU/网络速率增量）。
+/// 平台采样器（Linux/macOS/Windows）：sysinfo 跨平台实现。
+/// FreeBSD 使用 `platform_freebsd`（无系统库依赖，便于交叉编译）。
+#[cfg(not(target_os = "freebsd"))]
 pub struct Collector {
     sys: sysinfo::System,
     disks: sysinfo::Disks,
@@ -31,7 +35,7 @@ pub struct Collector {
     exclude_iface: Vec<String>,
 }
 
-const EXPECT_FS: &[&str] = &[
+pub(crate) const EXPECT_FS: &[&str] = &[
     "apfs",
     "hfs",
     "ext4",
@@ -49,8 +53,12 @@ const EXPECT_FS: &[&str] = &[
     "exfat",
     "xfs",
     "fuse.rclone",
+    "ufs",
+    "msdosfs",
+    "fusefs",
 ];
 
+#[cfg(not(target_os = "freebsd"))]
 impl Collector {
     pub fn new(iface: Vec<String>, exclude_iface: Vec<String>) -> Collector {
         let mut sys = sysinfo::System::new_with_specifics(
@@ -219,7 +227,7 @@ impl Collector {
 ///   - netstat2 按进程 fd 枚举 socket：以 root 运行时可全量；非 root 仅统计可见进程（语义差异）
 ///   - kern.num_threads 为含内核线程的总线程数（旧 ps -axM 仅用户态）
 /// - FreeBSD：netstat2 不支持，保留传统命令（边缘平台，逐周期开销可接受）
-fn tupd(proc_count: u32) -> (u32, u32, u32, u32) {
+pub(crate) fn tupd(proc_count: u32) -> (u32, u32, u32, u32) {
     #[cfg(target_os = "linux")]
     {
         let t = std::fs::read_to_string("/proc/net/tcp")
@@ -269,6 +277,7 @@ fn tupd(proc_count: u32) -> (u32, u32, u32, u32) {
     }
     #[cfg(target_os = "freebsd")]
     {
+        let _ = proc_count; // FreeBSD 分支的进程/线程数由 ps 统计
         let tcp = std::process::Command::new("netstat")
             .args(["-n", "-p", "tcp"])
             .output()
@@ -315,3 +324,6 @@ fn mac_threads() -> u32 {
         0
     }
 }
+
+#[cfg(target_os = "freebsd")]
+pub use crate::platform_freebsd::Collector;

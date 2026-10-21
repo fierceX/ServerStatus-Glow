@@ -109,6 +109,25 @@ jobs:
       - name: vnStat mode E2E (fake vnstat)
         run: ./scripts/vnstat-e2e.sh
 
+  cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.96.0"
+          targets: x86_64-unknown-linux-musl,x86_64-unknown-freebsd
+      - uses: Swatinem/rust-cache@v2
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Install cargo-zigbuild
+        run: cargo install cargo-zigbuild --locked
+      - name: Cross build (musl + freebsd)
+        run: ./scripts/build-targets.sh
+
   web:
     runs-on: ubuntu-latest
     defaults:

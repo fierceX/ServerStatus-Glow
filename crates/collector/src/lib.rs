@@ -4,6 +4,8 @@
 
 pub mod config;
 pub mod platform;
+#[cfg(target_os = "freebsd")]
+mod platform_freebsd;
 pub mod probe;
 pub mod transport;
 pub mod vnstat;

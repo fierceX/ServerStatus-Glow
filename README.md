@@ -68,7 +68,13 @@ make fmt-check && make clippy && make test   # rust 门禁
 make web-build                              # pnpm install + build
 make smoke                                  # 端到端冒烟
 make openapi                                # 生成 openapi.json + web/src/api/generated.d.ts
+make cross                                  # 交叉构建 Linux musl + FreeBSD（zig/cargo-zigbuild）
 ```
+
+- 交叉构建依赖：`rustup target add x86_64-unknown-linux-musl x86_64-unknown-freebsd`、
+  `brew install zig`、`cargo install cargo-zigbuild`；产物在 `target/<triple>/release/`。
+- Linux musl 为**静态** ELF；FreeBSD 产物为 `FreeBSD 14` ELF，仅依赖 `libc.so.7/libm.so.5/libthr.so.3`
+  （采集器 FreeBSD 实现走 `sysctl/getifaddrs/getfsstat`，不链接 `libkvm/libgeom/libdevstat` 等系统库）。
 
 - MSRV：1.94（CI：stable 1.96 + 1.94 双 job）
 - 数据库：初始 Schema v1（`schema/schema.sql`）+ 迁移 v2（注册码落库）/v3（`alert_transitions` 自增修复）/
