@@ -15,6 +15,9 @@ http_addr = "127.0.0.1:$PORT"
 db_path = "$DIR/stats.db"
 registration_codes = ["e2e-code"]
 internal_token = "it-token"
+# 告警引擎：e2e 需要快速观察，1s 一次
+
+alerts.tick_secs = 1
 EOF
 
 SSR_MASTER_KEY=e2e-master SSR_ADMIN_PASS=testpass SSR_JWT_SECRET=testjwt \
@@ -87,7 +90,33 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/report" -H 'content
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/report" -H 'content-type: application/x-protobuf' --data-binary 'garbage' -H "x-host-id: $HOST" -H "x-key-id: $KEY" -H 'x-timestamp: 1' -H 'x-seq: 9' -H 'x-signature: aa')
 [ "$CODE" = "400" ] && ok "report malformed -> 400" || bad "report malformed 400 (got $CODE)"
 
-# 11) SPA
+# 11) M3：规则 CRUD + dry-run + 触发链路（alerts/incidents）
+RID=$(curl -fsS -X POST "$BASE/api/v1/admin/rules" -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+  -d '{"name":"online-up","metric":"online","op":">=","threshold":1,"duration_secs":0,"severity":"warning"}' \
+  | sed -E 's/.*"id":([0-9]+).*/\1/')
+[ -n "$RID" ] && ok "create alert rule (id=$RID)" || bad "create alert rule"
+
+curl -fsS -X POST "$BASE/api/v1/admin/rules/$RID/dry-run" -H "Authorization: Bearer $T" | grep -q '"hosts"' \
+  && ok "rule dry-run" || bad "rule dry-run"
+
+FIRED=""
+for _ in $(seq 1 20); do
+  A=$(curl -fsS "$BASE/api/v1/alerts" || true)
+  echo "$A" | grep -q 'online-up' && { FIRED=1; break; }
+  sleep 0.5
+done
+[ -n "$FIRED" ] && ok "rule fires -> /alerts" || bad "rule fires -> /alerts"
+
+curl -fsS "$BASE/api/v1/incidents" | grep -q '"kind":"Alert"' \
+  && ok "alert incident created" || bad "alert incident created"
+
+curl -fsS "$BASE/api/v1/uptime?host=$HOST&range=day" | grep -q '"mttr_secs"' \
+  && ok "uptime includes mttr/mtbf" || bad "uptime includes mttr/mtbf"
+
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/v1/admin/rules/$RID" -H "Authorization: Bearer $T")
+[ "$CODE" = "204" ] && ok "delete alert rule" || bad "delete alert rule (got $CODE)"
+
+# 12) SPA
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")
 [ "$CODE" = "200" ] && ok "spa root 200" || bad "spa root (got $CODE)"
 

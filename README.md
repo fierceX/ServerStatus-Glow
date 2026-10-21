@@ -28,7 +28,8 @@ cargo run -p glow-collector -- --config client.toml
 - `POST /report` — 唯一上报通道（protobuf + HMAC；204/400/401/429/5xx）
 - `POST /api/v1/register` — 一次性注册码发放 `host_id/key_id/secret`
 - `POST /api/v1/admin/auth` — JWT 登录；`GET /api/v1/admin/hosts`（Bearer）
-- `GET /api/v1/status|hosts|history|alerts|incidents|uptime`（alerts 仅返回 firing；M3 前恒为空数组）
+- `GET /api/v1/status|hosts|history|alerts|incidents|uptime`（alerts 仅返回 firing）
+- 管理（Bearer JWT）：`/api/v1/admin/hosts`、`/rules`(CRUD+dry-run)、`/silences`、`/maintenance`
 - `GET /api/v1/export?format=csv` — text/csv 分块流式
 - `GET /healthz`、`GET /openapi.json`
 - `GET /internal/*` — 仅 service token（`x-service-token`），供未来 glow-ai 只读使用
@@ -58,7 +59,11 @@ M2 collector + 注册 + status/history API + 最小 SPA ✅
 （M2 收口：`/alerts`·`/incidents` 参数绑定修复、`--dev-insecure` 显式开发口令、注册码 v2 落库 + 限速、
 清理任务分批 + 聚合心跳、`read_pool_size`/`static_spa`/`max_lookback_secs` 接线、OpenAPI 契约闭环、
 旧前端配置/旧 systemd 名/调试产物拆迁）
-M3 告警引擎/Incident/outbox ◻ M4 管理 CRUD/外部探测/审计 ◻ M5 高级前端/导出报表/metrics/TLS ◻ M6 glow-ai ◻
+M3 告警引擎/Incident/可用性/维护窗口/静默 ✅
+（规则 CRUD + dry-run、`inactive→pending→firing→recovered` 持久化状态机、冷却/flapping/silence/maintenance、
+NodeDown/NodeUp Incident、outbox 幂等/指数退避/notification_log（**渠道适配器本期未接入**）、
+`/api/v1/alerts|incidents` 过滤、uptime 含 MTTR/MTBF 且缺失 bucket 计入不可用）
+M4 管理 CRUD/外部探测/审计 ◻ M5 高级前端/导出报表/metrics/TLS ◻ M6 glow-ai ◻
 
 ## 许可
 

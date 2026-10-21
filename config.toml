@@ -31,6 +31,14 @@ seed_hosts = [
 retention_raw_days = 7
 retention_agg_days = 365
 
+alerts.enabled = true
+alerts.tick_secs = 30
+alerts.cooldown_secs = 300
+alerts.flapping_window_secs = 3600
+alerts.flapping_threshold = 6
+alerts.outbox_batch = 20
+alerts.outbox_max_attempts = 5
+
 [aggregation]
 enabled = true
 tick_secs = 60

@@ -3,10 +3,10 @@
 //! CORS：同源或显式白名单（移除旧 `CORS Any`）。
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use glow_server_core::*;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,8 @@ use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
 
 use crate::dto::*;
+use glow_server_core::alert::store as alert_store;
+use glow_server_core::alert::{metric_value, scope_matches, HostView};
 
 pub type AppState = Arc<AppInner>;
 
@@ -22,6 +24,8 @@ pub struct AppInner {
     pub registry: Registry,
     pub query: SqlQueryService,
     pub store: Arc<SqliteStore>,
+    /// 写队列（M3/M4 admin CRUD 使用）
+    pub queue: WriteQueue,
     pub health: Arc<glow_server_core::Health>,
     pub jwt_secret: Vec<u8>,
     pub admin_user: String,
@@ -114,7 +118,18 @@ pub struct Health {
         api_incidents,
         api_uptime,
         api_export,
-        healthz
+        healthz,
+        admin_rules_list,
+        admin_rules_create,
+        admin_rules_update,
+        admin_rules_delete,
+        admin_rules_dry_run,
+        admin_silences_list,
+        admin_silences_create,
+        admin_silence_delete,
+        admin_maintenance_list,
+        admin_maintenance_create,
+        admin_maintenance_delete
     ),
     components(schemas(
         RegisterReq,
@@ -133,7 +148,13 @@ pub struct Health {
         HistoryWindowDto,
         AlertStateDto,
         IncidentDto,
-        UptimeReportDto
+        UptimeReportDto,
+        RuleDto,
+        RuleReq,
+        DryRunDto,
+        DryRunHostDto,
+        WindowDto,
+        WindowReq
     ))
 )]
 pub struct ApiDoc;
@@ -159,6 +180,22 @@ pub fn router(state: AppState) -> Router {
 
     let admin = Router::new()
         .route("/api/v1/admin/hosts", get(admin_hosts))
+        .route("/api/v1/admin/rules", get(admin_rules_list).post(admin_rules_create))
+        .route(
+            "/api/v1/admin/rules/{id}",
+            patch(admin_rules_update).delete(admin_rules_delete),
+        )
+        .route("/api/v1/admin/rules/{id}/dry-run", post(admin_rules_dry_run))
+        .route(
+            "/api/v1/admin/silences",
+            get(admin_silences_list).post(admin_silences_create),
+        )
+        .route("/api/v1/admin/silences/{id}", delete(admin_silence_delete))
+        .route(
+            "/api/v1/admin/maintenance",
+            get(admin_maintenance_list).post(admin_maintenance_create),
+        )
+        .route("/api/v1/admin/maintenance/{id}", delete(admin_maintenance_delete))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), admin_guard));
 
     let internal = Router::new()
@@ -199,6 +236,28 @@ pub struct HistoryParams {
 
 fn default_limit() -> u32 {
     500
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct AlertsParams {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default = "default_alert_limit")]
+    pub limit: u32,
+}
+
+fn default_alert_limit() -> u32 {
+    100
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct IncidentsParams {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default = "default_alert_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub offset: u32,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -436,8 +495,12 @@ async fn api_history(State(state): State<AppState>, Query(p): Query<HistoryParam
 
 /// GET /api/v1/alerts
 #[utoipa::path(get, path = "/api/v1/alerts", responses((status = 200, body = [AlertStateDto])))]
-async fn api_alerts(State(state): State<AppState>) -> Response {
-    match state.query.list_alerts(&AlertQuery::default()).await {
+async fn api_alerts(State(state): State<AppState>, Query(p): Query<AlertsParams>) -> Response {
+    let q = AlertQuery {
+        host: p.host,
+        limit: p.limit,
+    };
+    match state.query.list_alerts(&q).await {
         Ok(v) => (
             StatusCode::OK,
             Json(v.iter().map(AlertStateDto::from).collect::<Vec<_>>()),
@@ -449,8 +512,13 @@ async fn api_alerts(State(state): State<AppState>) -> Response {
 
 /// GET /api/v1/incidents
 #[utoipa::path(get, path = "/api/v1/incidents", responses((status = 200, body = [IncidentDto])))]
-async fn api_incidents(State(state): State<AppState>) -> Response {
-    match state.query.list_incidents(&IncidentQuery::default()).await {
+async fn api_incidents(State(state): State<AppState>, Query(p): Query<IncidentsParams>) -> Response {
+    let q = IncidentQuery {
+        host: p.host,
+        limit: p.limit,
+        offset: p.offset,
+    };
+    match state.query.list_incidents(&q).await {
         Ok(v) => (
             StatusCode::OK,
             Json(v.iter().map(IncidentDto::from).collect::<Vec<_>>()),
@@ -608,4 +676,243 @@ async fn static_handler(uri: axum::http::Uri) -> Response {
         .body(Body::from(FALLBACK_HTML))
         .unwrap()
         .into_response()
+}
+
+// ---------- M3：admin 告警规则 / 静默 / 维护窗口 ----------
+
+async fn run_write<T, F>(state: &AppState, f: F) -> std::result::Result<T, ServiceError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut rusqlite::Connection) -> std::result::Result<T, ServiceError> + Send + 'static,
+{
+    let sink = Arc::new(std::sync::Mutex::new(None));
+    let sink2 = sink.clone();
+    state
+        .queue
+        .submit_high_ack(move |conn| {
+            let v = f(conn)?;
+            *sink2.lock().expect("write sink") = Some(v);
+            Ok(Ack::Ok)
+        })
+        .await?;
+    let value = sink.lock().expect("write sink").take();
+    value.ok_or_else(|| ServiceError::internal("write produced no value"))
+}
+
+async fn read_rules(state: &AppState) -> std::result::Result<Vec<glow_server_core::Rule>, ServiceError> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        alert_store::list_rules(&conn, false)
+    })
+    .await
+    .map_err(|e| ServiceError::internal(format!("rules read panic: {e}")))?
+}
+
+fn rule_dto(id: i64, input: &RuleInput, updated_at: i64) -> RuleDto {
+    RuleDto {
+        id,
+        name: input.name.clone(),
+        metric: input.metric.clone(),
+        op: input.op.clone(),
+        threshold: input.threshold,
+        duration_secs: input.duration_secs,
+        severity: input.severity.clone(),
+        enabled: input.enabled,
+        host_scope: input.host_scope.clone(),
+        channels: input.channels.clone(),
+        updated_at,
+    }
+}
+
+/// GET /api/v1/admin/rules
+#[utoipa::path(get, path = "/api/v1/admin/rules", responses((status = 200, body = [RuleDto])))]
+async fn admin_rules_list(State(state): State<AppState>) -> Response {
+    match read_rules(&state).await {
+        Ok(v) => (StatusCode::OK, Json(v.iter().map(RuleDto::from).collect::<Vec<_>>())).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// POST /api/v1/admin/rules
+#[utoipa::path(post, path = "/api/v1/admin/rules", request_body = RuleReq, responses((status = 200, body = RuleDto)))]
+async fn admin_rules_create(State(state): State<AppState>, Json(req): Json<RuleReq>) -> Response {
+    let input = req.into_input();
+    let now = glow_server_core::time::now_seconds();
+    let input2 = input.clone();
+    match run_write(&state, move |conn| alert_store::insert_rule(conn, &input2, now)).await {
+        Ok(id) => (StatusCode::OK, Json(rule_dto(id, &input, now))).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// PATCH /api/v1/admin/rules/{id}
+#[utoipa::path(patch, path = "/api/v1/admin/rules/{id}", request_body = RuleReq, responses((status = 200, body = RuleDto)))]
+async fn admin_rules_update(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+    Json(req): Json<RuleReq>,
+) -> Response {
+    let input = req.into_input();
+    let now = glow_server_core::time::now_seconds();
+    let input2 = input.clone();
+    match run_write(&state, move |conn| alert_store::update_rule(conn, id, &input2, now)).await {
+        Ok(true) => (StatusCode::OK, Json(rule_dto(id, &input, now))).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "rule not found").into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// DELETE /api/v1/admin/rules/{id}
+#[utoipa::path(delete, path = "/api/v1/admin/rules/{id}", responses((status = 204)))]
+async fn admin_rules_delete(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
+    match run_write(&state, move |conn| alert_store::delete_rule(conn, id)).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "rule not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// POST /api/v1/admin/rules/{id}/dry-run
+#[utoipa::path(post, path = "/api/v1/admin/rules/{id}/dry-run", responses((status = 200, body = DryRunDto)))]
+async fn admin_rules_dry_run(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
+    let store = state.store.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        let rule = alert_store::get_rule(&conn, id)?;
+        let mut phases = std::collections::HashMap::new();
+        if rule.is_some() {
+            let mut stmt = conn.prepare("SELECT host_id, phase FROM alert_state WHERE rule_id=?1")?;
+            let rows = stmt.query_map([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (host, phase) = row?;
+                phases.insert(host, phase);
+            }
+        }
+        Ok::<_, ServiceError>((rule, phases))
+    })
+    .await;
+    let (rule, phases) = match loaded {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let Some(rule) = rule else {
+        return (StatusCode::NOT_FOUND, "rule not found").into_response();
+    };
+    let snapshots = match state.query.current_snapshot().await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let hosts = snapshots
+        .iter()
+        .map(HostView::from_snapshot)
+        .filter(|h| scope_matches(&rule.host_scope, h))
+        .map(|h| {
+            let value = metric_value(&h, &rule.metric);
+            let satisfied = value.and_then(|v| glow_server_core::alert::compare(v, &rule.op, rule.threshold));
+            DryRunHostDto {
+                phase: phases.get(&h.id).cloned().unwrap_or_else(|| "inactive".into()),
+                host: h.name,
+                value,
+                satisfied,
+            }
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(DryRunDto {
+            rule_id: rule.id,
+            rule_name: rule.name,
+            hosts,
+        }),
+    )
+        .into_response()
+}
+
+async fn list_windows(state: &AppState, table: &'static str) -> std::result::Result<Vec<WindowDto>, ServiceError> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        let rows = alert_store::load_window_rows(&conn, table)?;
+        Ok::<_, ServiceError>(rows.iter().map(WindowDto::from).collect())
+    })
+    .await
+    .map_err(|e| ServiceError::internal(format!("windows read panic: {e}")))?
+}
+
+async fn create_window(state: AppState, table: &'static str, req: WindowReq) -> Response {
+    let WindowReq {
+        scope,
+        starts_at,
+        ends_at,
+        reason,
+        created_by,
+    } = req;
+    let dto = WindowDto {
+        id: 0,
+        scope: scope.clone(),
+        starts_at,
+        ends_at,
+        reason: reason.clone(),
+        created_by: created_by.clone(),
+    };
+    match run_write(&state, move |conn| {
+        alert_store::insert_window(conn, table, &scope, starts_at, ends_at, &reason, &created_by)
+    })
+    .await
+    {
+        Ok(id) => (StatusCode::OK, Json(WindowDto { id, ..dto })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn delete_window(state: AppState, table: &'static str, id: i64) -> Response {
+    match run_write(&state, move |conn| alert_store::delete_window(conn, table, id)).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/admin/silences
+#[utoipa::path(get, path = "/api/v1/admin/silences", responses((status = 200, body = [WindowDto])))]
+async fn admin_silences_list(State(state): State<AppState>) -> Response {
+    match list_windows(&state, "silences").await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// POST /api/v1/admin/silences
+#[utoipa::path(post, path = "/api/v1/admin/silences", request_body = WindowReq, responses((status = 200, body = WindowDto)))]
+async fn admin_silences_create(State(state): State<AppState>, Json(req): Json<WindowReq>) -> Response {
+    create_window(state, "silences", req).await
+}
+
+/// DELETE /api/v1/admin/silences/{id}
+#[utoipa::path(delete, path = "/api/v1/admin/silences/{id}", responses((status = 204)))]
+async fn admin_silence_delete(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
+    delete_window(state, "silences", id).await
+}
+
+/// GET /api/v1/admin/maintenance
+#[utoipa::path(get, path = "/api/v1/admin/maintenance", responses((status = 200, body = [WindowDto])))]
+async fn admin_maintenance_list(State(state): State<AppState>) -> Response {
+    match list_windows(&state, "maintenance_windows").await {
+        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// POST /api/v1/admin/maintenance
+#[utoipa::path(post, path = "/api/v1/admin/maintenance", request_body = WindowReq, responses((status = 200, body = WindowDto)))]
+async fn admin_maintenance_create(State(state): State<AppState>, Json(req): Json<WindowReq>) -> Response {
+    create_window(state, "maintenance_windows", req).await
+}
+
+/// DELETE /api/v1/admin/maintenance/{id}
+#[utoipa::path(delete, path = "/api/v1/admin/maintenance/{id}", responses((status = 204)))]
+async fn admin_maintenance_delete(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
+    delete_window(state, "maintenance_windows", id).await
 }

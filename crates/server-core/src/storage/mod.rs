@@ -271,9 +271,20 @@ fn check_migrate(conn: &rusqlite::Connection) -> Result<()> {
             )));
         }
     }
-    if version != 2 {
+    if version == 2 {
+        // v1 的 alert_transitions 是 WITHOUT ROWID + INTEGER PRIMARY KEY → 不会自增，
+        // 任何 INSERT 都失败；v3 重建为 rowid 表（M3 引擎实测发现）。
+        conn.execute_batch(SCHEMA_V3_SQL)?;
+        version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 3 {
+            return Err(ServiceError::internal(format!(
+                "migration v3 left user_version={version}"
+            )));
+        }
+    }
+    if version != 3 {
         return Err(ServiceError::invalid(format!(
-            "unsupported schema user_version={version} (expected 2)"
+            "unsupported schema user_version={version} (expected 3)"
         )));
     }
     Ok(())
@@ -287,8 +298,14 @@ pub const SCHEMA_V2_SQL: &str = include_str!(concat!(
     "/../../schema/migrations/002_registration_codes.sql"
 ));
 
+/// v2 → v3：修复 `alert_transitions` 自增主键（WITHOUT ROWID + INTEGER PRIMARY KEY 不会自增）
+pub const SCHEMA_V3_SQL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../schema/migrations/003_alert_transitions_autoid.sql"
+));
+
 /// 当前 schema 版本（= 最后一个迁移文件的编号）。
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// 极简只读连接池：上限 = `read_pool_size`；借出时 `Deref`，Drop 时自动归还。
 /// 超过上限时阻塞等待（调用方均在 `spawn_blocking` 中），不会无界开连接。

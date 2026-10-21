@@ -21,7 +21,7 @@ async fn schema_contract_empty_db() {
     let store = SqliteStore::open_ephemeral().unwrap();
     let conn = store.read().unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 2, "schema init must migrate to v2 (registration_codes)");
+    assert_eq!(version, 3, "schema init must migrate to v3");
     // 外键契约：foreign_key_check 必须无违反
     let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
     let violations: Vec<i64> = stmt

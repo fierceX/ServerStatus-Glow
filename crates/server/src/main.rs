@@ -154,11 +154,67 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // M3：告警引擎 + outbox（通知渠道本期未启用：registry 为空）
+    if cfg.file.alerts.enabled {
+        let alerts_cfg = cfg.file.alerts.clone();
+        let engine = AlertEngine::new(
+            store.clone(),
+            queue.clone(),
+            EngineConfig {
+                offline_secs: cfg.file.offline_secs as i64,
+                cooldown_secs: alerts_cfg.cooldown_secs,
+                flapping_window_secs: alerts_cfg.flapping_window_secs,
+                flapping_threshold: alerts_cfg.flapping_threshold,
+            },
+            Arc::new(glow_server_core::time::now_seconds),
+        );
+        let tick_secs = alerts_cfg.tick_secs.max(1);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
+            loop {
+                tick.tick().await;
+                match engine.tick().await {
+                    Ok(r) if r.actions > 0 => {
+                        tracing::debug!(actions = r.actions, hosts = r.hosts, "alert tick")
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "alert tick failed"),
+                }
+            }
+        });
+
+        let outbox = OutboxWorker::new(
+            store.clone(),
+            queue.clone(),
+            Arc::new(ChannelRegistry::new()),
+            Arc::new(glow_server_core::time::now_seconds),
+            alerts_cfg.outbox_max_attempts,
+        );
+        let batch = alerts_cfg.outbox_batch;
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            loop {
+                tick.tick().await;
+                match outbox.tick(batch).await {
+                    Ok(r) if r.delivered + r.failed + r.retried > 0 => tracing::debug!(
+                        delivered = r.delivered,
+                        retried = r.retried,
+                        failed = r.failed,
+                        "outbox tick"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "outbox tick failed"),
+                }
+            }
+        });
+    }
+
     let state: api::AppState = Arc::new(api::AppInner {
         ingest,
         registry,
         query,
         store: store.clone(),
+        queue: queue.clone(),
         health: health.clone(),
         jwt_secret: cfg.file.jwt_secret.as_bytes().to_vec(),
         admin_user: cfg.file.admin_user.clone(),

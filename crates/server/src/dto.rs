@@ -4,7 +4,7 @@
 //! 保证 OpenAPI 声明与实际响应体一致（此前 paths 只有状态码、无 body schema，前端手写类型）。
 
 use glow_server_core::domain::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -330,6 +330,10 @@ pub struct UptimeReportDto {
     pub total_buckets: i64,
     pub up_buckets: i64,
     pub ratio: f64,
+    pub mttr_secs: Option<f64>,
+    pub mtbf_secs: Option<f64>,
+    pub downtime_secs: i64,
+    pub incident_count: i64,
 }
 
 impl From<&UptimeReport> for UptimeReportDto {
@@ -346,6 +350,140 @@ impl From<&UptimeReport> for UptimeReportDto {
             total_buckets: u.total_buckets,
             up_buckets: u.up_buckets,
             ratio: u.ratio,
+            mttr_secs: u.mttr_secs,
+            mtbf_secs: u.mtbf_secs,
+            downtime_secs: u.downtime_secs,
+            incident_count: u.incident_count,
         }
     }
+}
+
+// ---------- M3：告警规则 / 静默 / 维护窗口 ----------
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct RuleDto {
+    pub id: i64,
+    pub name: String,
+    pub metric: String,
+    pub op: String,
+    pub threshold: f64,
+    pub duration_secs: i64,
+    pub severity: String,
+    pub enabled: bool,
+    pub host_scope: String,
+    pub channels: Vec<String>,
+    pub updated_at: i64,
+}
+
+impl From<&glow_server_core::Rule> for RuleDto {
+    fn from(r: &glow_server_core::Rule) -> Self {
+        RuleDto {
+            id: r.id,
+            name: r.name.clone(),
+            metric: r.metric.clone(),
+            op: r.op.clone(),
+            threshold: r.threshold,
+            duration_secs: r.duration_secs,
+            severity: r.severity.clone(),
+            enabled: r.enabled,
+            host_scope: r.host_scope.clone(),
+            channels: r.channels.clone(),
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RuleReq {
+    pub name: String,
+    pub metric: String,
+    pub op: String,
+    pub threshold: f64,
+    #[serde(default)]
+    pub duration_secs: i64,
+    #[serde(default = "default_severity")]
+    pub severity: String,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_scope")]
+    pub host_scope: String,
+    #[serde(default)]
+    pub channels: Vec<String>,
+}
+
+fn default_severity() -> String {
+    "warning".into()
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn default_scope() -> String {
+    "*".into()
+}
+
+impl RuleReq {
+    pub fn into_input(self) -> glow_server_core::RuleInput {
+        glow_server_core::RuleInput {
+            name: self.name,
+            metric: self.metric,
+            op: self.op,
+            threshold: self.threshold,
+            duration_secs: self.duration_secs,
+            severity: self.severity,
+            enabled: self.enabled,
+            host_scope: self.host_scope,
+            channels: self.channels,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DryRunHostDto {
+    pub host: String,
+    pub value: Option<f64>,
+    pub satisfied: Option<bool>,
+    pub phase: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct DryRunDto {
+    pub rule_id: i64,
+    pub rule_name: String,
+    pub hosts: Vec<DryRunHostDto>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct WindowDto {
+    pub id: i64,
+    pub scope: String,
+    pub starts_at: i64,
+    pub ends_at: i64,
+    pub reason: String,
+    pub created_by: String,
+}
+
+impl From<&glow_server_core::alert::store::WindowRow> for WindowDto {
+    fn from(w: &glow_server_core::alert::store::WindowRow) -> Self {
+        WindowDto {
+            id: w.0,
+            scope: w.1.clone(),
+            starts_at: w.2,
+            ends_at: w.3,
+            reason: w.4.clone(),
+            created_by: w.5.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct WindowReq {
+    pub scope: String,
+    pub starts_at: i64,
+    pub ends_at: i64,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub created_by: String,
 }

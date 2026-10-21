@@ -1096,7 +1096,8 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 | M2 collector + 注册 + API + SPA | ✅ | `scripts/smoke.sh`、`scripts/e2e.sh`（CI 内）；注册码 v2 落库（重启不复活）+ 按 IP 限速 |
 | M2 收口 | ✅ | `/api/v1/alerts`·`/incidents` 默认查询 200；`--dev-insecure` 显式 `dev-insecure-pass`；Docker 端口统一 8080 + `.dockerignore`；清理按 1000 行/批；聚合心跳供 `/healthz` |
 | 契约 | ✅ | `glow-server --openapi` → `openapi.json` → `web/src/api/generated.d.ts`；CI diff 门禁 |
-| M3 告警引擎 / Incident / outbox | 进行中 | 见下方阶段计划 |
+| M3 告警引擎 / Incident / outbox | ✅（通知渠道除外） | 规则 CRUD+dry-run；`pending/firing/recovered` 状态机（重启恢复）；冷却/flapping/silence/maintenance；NodeDown/NodeUp Incident；outbox 幂等/指数退避/notification_log；`d2` 决定本期不接渠道适配器；`glow-server-core/tests/alert_engine.rs`、`scripts/e2e.sh` |
+| Schema 迁移 | v1→v2→v3 | v2 注册码落库；**v3 修复 `alert_transitions` 的 `WITHOUT ROWID + INTEGER PRIMARY KEY` 不自增缺陷**（M3 实测发现） |
 | M4 管理 CRUD / 探测 / 审计 | 待开始 | |
 | M5 metrics / 导出 / TLS / 前端能力 | 待开始 | |
 | M6 glow-ai | 本期不做 | 设计 §9；需单独确认 |

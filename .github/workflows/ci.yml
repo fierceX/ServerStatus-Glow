@@ -46,13 +46,23 @@ jobs:
           echo "schema user_version=$V"
           # v1 初始 schema 本身是 1；迁移由 server 启动时执行（storage::check_migrate）
           test "$V" = "1"
-      - name: Migration v2 applies on top of v1
+      - name: Migrations v2 + v3 apply on top of v1
         run: |
           set -eu
-          OUT=$(sqlite3 :memory: ".read schema/schema.sql" ".read schema/migrations/002_registration_codes.sql" \
-            "PRAGMA foreign_key_check;" "PRAGMA user_version;" "SELECT COUNT(*) FROM registration_codes;")
-          echo "$OUT"
-          echo "$OUT" | tail -2 | head -1 | grep -qx "2"
+          MIGRATIONS=".read schema/schema.sql .read schema/migrations/002_registration_codes.sql .read schema/migrations/003_alert_transitions_autoid.sql"
+          V=$(sqlite3 :memory: $MIGRATIONS "PRAGMA user_version;")
+          echo "schema user_version after migrations=$V"
+          test "$V" = "3"
+          FK=$(sqlite3 :memory: $MIGRATIONS "PRAGMA foreign_key_check;")
+          test -z "$FK" || { echo "FK violations: $FK"; exit 1; }
+          N=$(sqlite3 :memory: $MIGRATIONS "SELECT COUNT(*) FROM registration_codes; SELECT COUNT(*) FROM alert_transitions;" | wc -l)
+          test "$N" = "2"
+          # alert_transitions 必须可自增插入（v3 修复）
+          sqlite3 :memory: $MIGRATIONS \
+            "INSERT INTO hosts(id,name,alias,group_id,meta_json,created_at,updated_at) VALUES(1,'h','','','{}',0,0);" \
+            "INSERT INTO alert_rules(id,name,metric,op,threshold,updated_at) VALUES(1,'r','cpu','>=',1,0);" \
+            "INSERT INTO alert_transitions(rule_id,host_id,ts,from_phase,to_phase,event) VALUES(1,1,0,'inactive','pending','pending');" \
+            "SELECT id FROM alert_transitions;" | grep -qx "1"
 
   openapi:
     runs-on: ubuntu-latest

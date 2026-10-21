@@ -599,20 +599,41 @@ impl QueryService for SqlQueryService {
                 let Some(host_id) = host_id else {
                     return Err(ServiceError::NotFound(format!("host {}", q.host)));
                 };
-                let (total, up): (i64, i64) = conn.query_row(
-                    "SELECT COUNT(*), CAST(ROUND(COALESCE(AVG(online_ratio), 0) * COUNT(*)) AS INTEGER) \
-                     FROM agg_stats WHERE host_id=?1 AND granularity=?2 AND bucket_ts>=?3",
+                let (up_sum, expected): (f64, i64) = conn.query_row(
+                    "SELECT COALESCE(SUM(online_ratio), 0), 0 FROM agg_stats \
+                     WHERE host_id=?1 AND granularity=?2 AND bucket_ts>=?3",
                     [host_id, gran.as_secs(), start],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                let ratio = if total > 0 { up as f64 / total as f64 } else { 0.0 };
+                // 缺失 bucket 计入不可用：分母 = 窗口内应有点数
+                let expected = expected.max(((now_ts() - start) / gran.as_secs()).max(1));
+                let ratio = (up_sum / expected as f64).clamp(0.0, 1.0);
+                let (incident_count, downtime): (i64, i64) = conn.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(COALESCE(ended_at, ?4) - started_at), 0) \
+                     FROM incidents WHERE host_id=?1 AND kind='NodeDown' AND started_at>=?3",
+                    rusqlite::params![host_id, gran.as_secs(), start, now_ts()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let window = (now_ts() - start).max(1);
+                let (mttr_secs, mtbf_secs) = if incident_count > 0 {
+                    (
+                        Some(downtime as f64 / incident_count as f64),
+                        Some(((window - downtime).max(0)) as f64 / incident_count as f64),
+                    )
+                } else {
+                    (None, None)
+                };
                 Ok(UptimeReport {
                     host: q.host,
                     range: q.range,
                     granularity: gran.as_secs(),
-                    total_buckets: total,
-                    up_buckets: up,
+                    total_buckets: expected,
+                    up_buckets: up_sum.round() as i64,
                     ratio,
+                    mttr_secs,
+                    mtbf_secs,
+                    downtime_secs: downtime,
+                    incident_count,
                 })
             })
             .await

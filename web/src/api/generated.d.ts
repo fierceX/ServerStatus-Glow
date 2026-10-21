@@ -38,6 +38,129 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/maintenance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/admin/maintenance */
+        get: operations["admin_maintenance_list"];
+        put?: never;
+        /** POST /api/v1/admin/maintenance */
+        post: operations["admin_maintenance_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/maintenance/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/admin/maintenance/{id} */
+        delete: operations["admin_maintenance_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/admin/rules */
+        get: operations["admin_rules_list"];
+        put?: never;
+        /** POST /api/v1/admin/rules */
+        post: operations["admin_rules_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/admin/rules/{id} */
+        delete: operations["admin_rules_delete"];
+        options?: never;
+        head?: never;
+        /** PATCH /api/v1/admin/rules/{id} */
+        patch: operations["admin_rules_update"];
+        trace?: never;
+    };
+    "/api/v1/admin/rules/{id}/dry-run": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/admin/rules/{id}/dry-run */
+        post: operations["admin_rules_dry_run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/silences": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/admin/silences */
+        get: operations["admin_silences_list"];
+        put?: never;
+        /** POST /api/v1/admin/silences */
+        post: operations["admin_silences_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/silences/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/admin/silences/{id} */
+        delete: operations["admin_silence_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/alerts": {
         parameters: {
             query?: never;
@@ -244,6 +367,19 @@ export interface components {
             /** Format: int64 */
             used: number;
         };
+        DryRunDto: {
+            hosts: components["schemas"]["DryRunHostDto"][];
+            /** Format: int64 */
+            rule_id: number;
+            rule_name: string;
+        };
+        DryRunHostDto: {
+            host: string;
+            phase: string;
+            satisfied?: boolean | null;
+            /** Format: double */
+            value?: number | null;
+        };
         Health: {
             ok: boolean;
             version: string;
@@ -381,6 +517,36 @@ export interface components {
             key_id: string;
             secret: string;
         };
+        RuleDto: {
+            channels: string[];
+            /** Format: int64 */
+            duration_secs: number;
+            enabled: boolean;
+            host_scope: string;
+            /** Format: int64 */
+            id: number;
+            metric: string;
+            name: string;
+            op: string;
+            severity: string;
+            /** Format: double */
+            threshold: number;
+            /** Format: int64 */
+            updated_at: number;
+        };
+        RuleReq: {
+            channels?: string[];
+            /** Format: int64 */
+            duration_secs?: number;
+            enabled?: boolean;
+            host_scope?: string;
+            metric: string;
+            name: string;
+            op: string;
+            severity?: string;
+            /** Format: double */
+            threshold: number;
+        };
         StatusResponse: {
             servers: components["schemas"]["HostSnapshotDto"][];
             /** Format: int64 */
@@ -402,8 +568,16 @@ export interface components {
         };
         UptimeReportDto: {
             /** Format: int64 */
+            downtime_secs: number;
+            /** Format: int64 */
             granularity: number;
             host: string;
+            /** Format: int64 */
+            incident_count: number;
+            /** Format: double */
+            mtbf_secs?: number | null;
+            /** Format: double */
+            mttr_secs?: number | null;
             range: string;
             /** Format: double */
             ratio: number;
@@ -411,6 +585,26 @@ export interface components {
             total_buckets: number;
             /** Format: int64 */
             up_buckets: number;
+        };
+        WindowDto: {
+            created_by: string;
+            /** Format: int64 */
+            ends_at: number;
+            /** Format: int64 */
+            id: number;
+            reason: string;
+            scope: string;
+            /** Format: int64 */
+            starts_at: number;
+        };
+        WindowReq: {
+            created_by?: string;
+            /** Format: int64 */
+            ends_at: number;
+            reason?: string;
+            scope: string;
+            /** Format: int64 */
+            starts_at: number;
         };
     };
     responses: never;
@@ -460,6 +654,225 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HostMetaDto"][];
                 };
+            };
+        };
+    };
+    admin_maintenance_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WindowDto"][];
+                };
+            };
+        };
+    };
+    admin_maintenance_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WindowReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WindowDto"];
+                };
+            };
+        };
+    };
+    admin_maintenance_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    admin_rules_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleDto"][];
+                };
+            };
+        };
+    };
+    admin_rules_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuleReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleDto"];
+                };
+            };
+        };
+    };
+    admin_rules_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    admin_rules_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RuleReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RuleDto"];
+                };
+            };
+        };
+    };
+    admin_rules_dry_run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DryRunDto"];
+                };
+            };
+        };
+    };
+    admin_silences_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WindowDto"][];
+                };
+            };
+        };
+    };
+    admin_silences_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WindowReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WindowDto"];
+                };
+            };
+        };
+    };
+    admin_silence_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

@@ -38,6 +38,7 @@ pub struct ConfigFile {
     pub retention_raw_days: u64,
     pub retention_agg_days: u64,
     pub aggregation: AggregationConfig,
+    pub alerts: AlertsConfig,
     pub static_spa: bool,
 }
 
@@ -65,6 +66,37 @@ pub struct AggregationConfig {
     pub max_lookback_secs: u64,
 }
 
+/// 告警引擎（设计 §3.2）：
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertsConfig {
+    pub enabled: bool,
+    /// 评估间隔（秒）
+    pub tick_secs: u64,
+    /// 恢复后的冷却时间（秒）：冷却期内不重复通知（状态仍照常评估）
+    pub cooldown_secs: i64,
+    /// flapping 滑动窗口（秒）与转换次数阈值
+    pub flapping_window_secs: i64,
+    pub flapping_threshold: i64,
+    /// outbox 每轮最多消费行数与最大尝试次数
+    pub outbox_batch: usize,
+    pub outbox_max_attempts: i64,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            enabled: true,
+            tick_secs: 30,
+            cooldown_secs: 300,
+            flapping_window_secs: 3600,
+            flapping_threshold: 6,
+            outbox_batch: 20,
+            outbox_max_attempts: 5,
+        }
+    }
+}
+
 impl Default for ConfigFile {
     fn default() -> Self {
         ConfigFile {
@@ -84,6 +116,7 @@ impl Default for ConfigFile {
             retention_raw_days: 7,
             retention_agg_days: 365,
             aggregation: AggregationConfig::default(),
+            alerts: AlertsConfig::default(),
             static_spa: true,
         }
     }
@@ -206,6 +239,10 @@ impl TypedConfig {
         r.push_str(&format!("registration_codes: {}\n", self.file.registration_codes.len()));
         r.push_str(&format!("seed_hosts: {}\n", self.file.seed_hosts.len()));
         r.push_str(&format!("aggregation: enabled={}\n", self.file.aggregation.enabled));
+        r.push_str(&format!(
+            "alerts: enabled={} tick={}s\n",
+            self.file.alerts.enabled, self.file.alerts.tick_secs
+        ));
         r.push_str("VALID\n");
         r
     }
@@ -240,6 +277,24 @@ fn validate(cfg: &ConfigFile, dev_insecure: bool) -> Result<()> {
     }
     if cfg.aggregation.batch_buckets == 0 || cfg.aggregation.batch_buckets > 1000 {
         errs.push("aggregation.batch_buckets must be in 1..=1000".into());
+    }
+    if cfg.alerts.tick_secs == 0 {
+        errs.push("alerts.tick_secs must be > 0".into());
+    }
+    if cfg.alerts.cooldown_secs < 0 {
+        errs.push("alerts.cooldown_secs must be >= 0".into());
+    }
+    if cfg.alerts.flapping_window_secs < 60 {
+        errs.push("alerts.flapping_window_secs must be >= 60".into());
+    }
+    if cfg.alerts.flapping_threshold < 1 {
+        errs.push("alerts.flapping_threshold must be >= 1".into());
+    }
+    if cfg.alerts.outbox_batch == 0 || cfg.alerts.outbox_batch > 1000 {
+        errs.push("alerts.outbox_batch must be in 1..=1000".into());
+    }
+    if cfg.alerts.outbox_max_attempts < 1 {
+        errs.push("alerts.outbox_max_attempts must be >= 1".into());
     }
 
     // 重复主机名（种子）fail-fast

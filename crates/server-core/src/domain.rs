@@ -272,9 +272,16 @@ pub struct UptimeReport {
     pub host: String,
     pub range: UptimeRange,
     pub granularity: i64,
+    /// 窗口内应有的 bucket 数（缺失 bucket 计入不可用，修正旧实现只统计已有 bucket 导致的虚高）
     pub total_buckets: i64,
     pub up_buckets: i64,
     pub ratio: f64,
+    /// 平均恢复时间（秒，仅 NodeDown 已关闭事故）
+    pub mttr_secs: Option<f64>,
+    /// 平均无故障时间（秒）
+    pub mtbf_secs: Option<f64>,
+    pub downtime_secs: i64,
+    pub incident_count: i64,
 }
 
 impl StatSample {
