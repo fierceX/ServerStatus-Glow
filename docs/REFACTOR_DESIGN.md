@@ -1082,3 +1082,21 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 - 上线前在发布说明中写明「全新安装」：旧部署需重建配置与客户端，不下发迁移工具。
 - 运行时可靠性由 outbox 保证：告警/通知先落库再消费，进程重启不丢任务。
 - webhook 预设：从现有脚本文案翻译为最小 JSON 模板，文档给出 discord/slack/bark/wechat 等价示例。
+
+---
+
+## 18. 实现状态（进度追踪）
+
+> 与 README 里程碑同步维护；每个阶段完成时更新本节，避免文档-实现漂移。
+
+| 里程碑 | 状态 | 证据 / 备注 |
+|---|---|---|
+| M0 契约 | ✅ | `crates/protocol`（proto/HMAC/seq policy 已知向量测试）、`schema/schema.sql`(v1) |
+| M1 server-core | ✅ | 双队列 writer（high→low biased）、单 writer 短事务 + oneshot、只读连接池（`read_pool_size` 上限）、级联聚合（虚拟时钟 fixture） |
+| M2 collector + 注册 + API + SPA | ✅ | `scripts/smoke.sh`、`scripts/e2e.sh`（CI 内）；注册码 v2 落库（重启不复活）+ 按 IP 限速 |
+| M2 收口 | ✅ | `/api/v1/alerts`·`/incidents` 默认查询 200；`--dev-insecure` 显式 `dev-insecure-pass`；Docker 端口统一 8080 + `.dockerignore`；清理按 1000 行/批；聚合心跳供 `/healthz` |
+| 契约 | ✅ | `glow-server --openapi` → `openapi.json` → `web/src/api/generated.d.ts`；CI diff 门禁 |
+| M3 告警引擎 / Incident / outbox | 进行中 | 见下方阶段计划 |
+| M4 管理 CRUD / 探测 / 审计 | 待开始 | |
+| M5 metrics / 导出 / TLS / 前端能力 | 待开始 | |
+| M6 glow-ai | 本期不做 | 设计 §9；需单独确认 |

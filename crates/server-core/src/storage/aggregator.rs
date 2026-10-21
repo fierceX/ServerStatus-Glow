@@ -25,20 +25,25 @@ pub struct Aggregator {
     queue: WriteQueue,
     now: NowFn,
     batch_buckets: usize,
+    /// 最多扫描到此（秒）；0 = 推到当前时间（`aggregation.max_lookback_secs`）。
+    max_lookback_secs: i64,
 }
 
 impl Aggregator {
-    pub fn new(store: SqliteStore, queue: WriteQueue, now: NowFn, batch_buckets: usize) -> Aggregator {
+    pub fn new(
+        store: SqliteStore,
+        queue: WriteQueue,
+        now: NowFn,
+        batch_buckets: usize,
+        max_lookback_secs: u64,
+    ) -> Aggregator {
         Aggregator {
             store,
             queue,
             now,
             batch_buckets,
+            max_lookback_secs: max_lookback_secs as i64,
         }
-    }
-
-    pub fn set_now(&self, f: impl Fn() -> i64 + Send + Sync + 'static) {
-        let _ = f;
     }
 
     /// 单个粒度一轮：返回本次 upsert 的 bucket 数量。
@@ -91,8 +96,13 @@ impl Aggregator {
             (None, None) => return Ok(0),
         };
 
-        // 最后一个“已关闭”bucket：bucket_ts + g <= now
-        let closed = now - (now % g) - g;
+        // 最后一个“已关闭”bucket：bucket_ts + g <= bound
+        let bound = if self.max_lookback_secs > 0 {
+            (now - self.max_lookback_secs).max(0)
+        } else {
+            now
+        };
+        let closed = bound - (bound % g) - g;
         if start > closed {
             return Ok(0);
         }

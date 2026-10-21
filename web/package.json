@@ -9,7 +9,7 @@
     "lint": "eslint --ext .js,.jsx,.ts,.tsx,.vue src",
     "typecheck": "vue-tsc --noEmit",
     "preview": "vite preview",
-    "gen:types": "openapi-typescript http://127.0.0.1:8080/openapi.json -o src/api/generated.d.ts"
+    "gen:types": "openapi-typescript ../openapi.json -o src/api/generated.d.ts"
   },
   "dependencies": {
     "@vueuse/core": "^10.5.0",
@@ -45,6 +45,9 @@
           ]
         }
       ]
-    }
+    },
+    "ignorePatterns": [
+      "src/api/generated.d.ts"
+    ]
   }
 }

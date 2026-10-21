@@ -35,6 +35,10 @@ KEY=$(echo "$REG" | sed -E 's/.*"key_id":"([^"]+)".*/\1/')
 SEC=$(echo "$REG" | sed -E 's/.*"secret":"([^"]+)".*/\1/')
 [ -n "$HOST" ] && [ -n "$KEY" ] && [ -n "$SEC" ] && ok "register ($HOST/$KEY)" || bad "register"
 
+# 3b) 一次性注册码：重启前也禁止复用（v2 落库；此处验证同进程重复使用 401）
+CODE2=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/register" -H 'content-type: application/json' -d '{"code":"e2e-code"}')
+[ "$CODE2" = "401" ] && ok "registration code single-use (401)" || bad "registration code single-use (got $CODE2)"
+
 # 4) 采集上报 5s
 ./target/debug/glow-collector --addr "$BASE/report" --token "$HOST:$KEY:$SEC" --interval 1 --config "$DIR/client.toml" > "$DIR/collector.log" 2>&1 &
 CPID=$!
@@ -63,6 +67,12 @@ T=$(curl -fsS -X POST "$BASE/api/v1/admin/auth" -H 'content-type: application/js
 [ -n "$T" ] && curl -fsS "$BASE/api/v1/admin/hosts" -H "Authorization: Bearer $T" | grep -q "$HOST" && ok "admin jwt -> hosts" || bad "admin jwt -> hosts"
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/admin/hosts")
 [ "$CODE" = "401" ] && ok "admin guard 401 without token" || bad "admin guard 401 (got $CODE)"
+
+# 8b) alerts/incidents 空列表契约（M2 修复：默认查询必须 200 + JSON 数组）
+A=$(curl -fsS "$BASE/api/v1/alerts")
+echo "$A" | grep -q '^\[' && ok "alerts default 200 + array" || bad "alerts default ($A)"
+I=$(curl -fsS "$BASE/api/v1/incidents")
+echo "$I" | grep -q '^\[' && ok "incidents default 200 + array" || bad "incidents default ($I)"
 
 # 9) internal 守卫
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/internal/status")

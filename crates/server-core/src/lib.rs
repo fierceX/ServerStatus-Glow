@@ -4,6 +4,7 @@
 pub mod config;
 pub mod domain;
 pub mod error;
+pub mod heartbeat;
 pub mod ingest;
 pub mod register;
 pub mod service;
@@ -12,10 +13,11 @@ pub mod storage;
 pub use config::TypedConfig;
 pub use domain::*;
 pub use error::{Result, ServiceError};
+pub use heartbeat::Health;
 pub use ingest::{IngestHeaders, IngestOutcome, IngestService};
 pub use register::{Registered, Registry};
 pub use service::{AlertQuery, IncidentQuery, QueryService, SqlQueryService};
-pub use storage::{Ack, IngestVerdict, SqliteStore, WriteQueue};
+pub use storage::{cleanup_batch, Ack, CleanupReport, IngestVerdict, SqliteStore, WriteQueue, BATCH_ROWS};
 
 pub mod time {
     /// UTC 秒（统一时间源；测试可用虚拟时钟替代）。

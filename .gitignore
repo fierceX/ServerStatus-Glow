@@ -4,10 +4,13 @@ stats.db*
 *.db-wal
 node_modules/
 web/dist/
-web/src/api/generated.d.ts
 client.toml
 client.state*
+client_state/
 dist.tgz
+*.bak-*
+截屏*.png
+$DIR/
 .DS_Store
 .server_status_sys_id
 secrets.toml

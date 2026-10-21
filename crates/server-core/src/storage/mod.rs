@@ -2,6 +2,9 @@
 //! 只读连接池；SqliteStore（WAL / PRAGMAs / user_version）；测试用临时文件 MemStore。
 
 pub mod aggregator;
+pub mod cleanup;
+
+pub use cleanup::{cleanup_batch, CleanupReport, BATCH_ROWS};
 
 use crate::error::{Result, ServiceError};
 use std::path::{Path, PathBuf};
@@ -175,8 +178,13 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    /// 打开（或初始化）数据库文件；空库执行 schema/schema.sql，`user_version` 校验。
+    /// 打开（或初始化）数据库文件；空库执行 schema 并迁移到最新版本。
     pub fn open(path: &Path) -> Result<SqliteStore> {
+        Self::open_with_pool(path, 4)
+    }
+
+    /// 打开并指定只读连接池上限（`config.read_pool_size`）。
+    pub fn open_with_pool(path: &Path, read_pool_size: u32) -> Result<SqliteStore> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -187,7 +195,7 @@ impl SqliteStore {
         check_migrate(&conn)?;
         Ok(SqliteStore {
             db_path: Some(path.to_path_buf()),
-            read_pool: ReadPool::new(),
+            read_pool: ReadPool::new(read_pool_size as usize),
         })
     }
 
@@ -206,7 +214,7 @@ impl SqliteStore {
         check_migrate(&conn)?;
         Ok(SqliteStore {
             db_path: None,
-            read_pool: ReadPool::new(),
+            read_pool: ReadPool::new(4),
         })
     }
 
@@ -220,8 +228,8 @@ impl SqliteStore {
         Ok(conn)
     }
 
-    /// 只读连接池取连接（query_only=ON）。
-    pub fn read(&self) -> Result<rusqlite::Connection> {
+    /// 只读连接（借出后 `Deref` 为 `Connection`，Drop 时归还池）。
+    pub fn read(&self) -> Result<ReadConn> {
         self.read_pool.get(&self.db_path)
     }
 
@@ -244,67 +252,156 @@ fn configure_write(conn: &rusqlite::Connection) -> Result<()> {
 }
 
 fn check_migrate(conn: &rusqlite::Connection) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    match version {
-        0 => {
-            conn.execute_batch(SCHEMA_SQL)?;
-            let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if v != 1 {
-                return Err(ServiceError::internal(format!("schema init left user_version={v}")));
-            }
-            Ok(())
+    let mut version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == 0 {
+        conn.execute_batch(SCHEMA_SQL)?;
+        version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 1 {
+            return Err(ServiceError::internal(format!(
+                "schema init left user_version={version}"
+            )));
         }
-        1 => Ok(()),
-        other => Err(ServiceError::invalid(format!(
-            "unsupported schema user_version={other} (expected 1)"
-        ))),
     }
+    if version == 1 {
+        conn.execute_batch(SCHEMA_V2_SQL)?;
+        version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 2 {
+            return Err(ServiceError::internal(format!(
+                "migration v2 left user_version={version}"
+            )));
+        }
+    }
+    if version != 2 {
+        return Err(ServiceError::invalid(format!(
+            "unsupported schema user_version={version} (expected 2)"
+        )));
+    }
+    Ok(())
 }
 
 pub const SCHEMA_SQL: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schema/schema.sql"));
 
-/// 极简只读连接池：借用-归还；每次归还后复用，读连接互不阻塞。
+/// v1 → v2：一次性注册码落库（重启不复活）
+pub const SCHEMA_V2_SQL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../schema/migrations/002_registration_codes.sql"
+));
+
+/// 当前 schema 版本（= 最后一个迁移文件的编号）。
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// 极简只读连接池：上限 = `read_pool_size`；借出时 `Deref`，Drop 时自动归还。
+/// 超过上限时阻塞等待（调用方均在 `spawn_blocking` 中），不会无界开连接。
 pub struct ReadPool {
-    conns: Arc<Mutex<Vec<rusqlite::Connection>>>,
+    shared: Arc<PoolShared>,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    cv: std::sync::Condvar,
+    max: usize,
+}
+
+struct PoolState {
+    idle: Vec<rusqlite::Connection>,
+    live: usize,
 }
 
 impl Clone for ReadPool {
     fn clone(&self) -> Self {
         ReadPool {
-            conns: self.conns.clone(),
+            shared: self.shared.clone(),
         }
     }
 }
 
+/// 借出的只读连接（Drop 时归还池中；池满则关闭）。
+pub struct ReadConn {
+    conn: Option<rusqlite::Connection>,
+    shared: Arc<PoolShared>,
+}
+
+impl std::ops::Deref for ReadConn {
+    type Target = rusqlite::Connection;
+    fn deref(&self) -> &Self::Target {
+        self.conn.as_ref().expect("read conn already released")
+    }
+}
+
+impl Drop for ReadConn {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else { return };
+        let mut st = self.shared.state.lock().expect("read pool poisoned");
+        if st.idle.len() < self.shared.max {
+            st.idle.push(conn);
+        } else {
+            st.live = st.live.saturating_sub(1);
+        }
+        drop(st);
+        self.shared.cv.notify_one();
+    }
+}
+
 impl ReadPool {
-    fn new() -> ReadPool {
+    fn new(max: usize) -> ReadPool {
         ReadPool {
-            conns: Arc::new(Mutex::new(Vec::new())),
+            shared: Arc::new(PoolShared {
+                state: Mutex::new(PoolState {
+                    idle: Vec::new(),
+                    live: 0,
+                }),
+                cv: std::sync::Condvar::new(),
+                max: max.max(1),
+            }),
         }
     }
 
-    /// 取连接：池中有则复用，否则新开（query_only=ON）。
-    pub fn get(&self, db_path: &Option<PathBuf>) -> Result<rusqlite::Connection> {
-        let mut conns = self.conns.lock().expect("read pool poisoned");
-        if let Some(c) = conns.pop() {
-            return Ok(c);
-        }
-        let c = match db_path {
-            Some(p) => rusqlite::Connection::open(p)?,
-            None => {
-                drop(conns);
-                return Err(ServiceError::internal("in-memory DB has no readable connections"));
+    /// 取连接：池中有则复用；未达上限则新开；否则等待归还（有上限 → 不会无界开连接）。
+    pub fn get(&self, db_path: &Option<PathBuf>) -> Result<ReadConn> {
+        let mut st = self.shared.state.lock().expect("read pool poisoned");
+        loop {
+            if let Some(conn) = st.idle.pop() {
+                return Ok(ReadConn {
+                    conn: Some(conn),
+                    shared: self.shared.clone(),
+                });
             }
-        };
-        c.pragma_update(None, "query_only", "ON")?;
-        c.pragma_update(None, "foreign_keys", "ON")?;
-        c.pragma_update(None, "busy_timeout", 5000)?;
-        Ok(c)
+            if st.live < self.shared.max {
+                st.live += 1;
+                drop(st);
+                let opened = match db_path {
+                    Some(p) => open_read_conn(p),
+                    None => Err(ServiceError::internal("in-memory DB has no readable connections")),
+                };
+                return match opened {
+                    Ok(conn) => Ok(ReadConn {
+                        conn: Some(conn),
+                        shared: self.shared.clone(),
+                    }),
+                    Err(e) => {
+                        let mut st = self.shared.state.lock().expect("read pool poisoned");
+                        st.live = st.live.saturating_sub(1);
+                        drop(st);
+                        self.shared.cv.notify_one();
+                        Err(e)
+                    }
+                };
+            }
+            st = self
+                .shared
+                .cv
+                .wait(st)
+                .map_err(|_| ServiceError::internal("read pool poisoned"))?;
+        }
     }
+}
 
-    pub fn release(&self, conn: rusqlite::Connection) {
-        self.conns.lock().expect("read pool poisoned").push(conn);
-    }
+fn open_read_conn(path: &Path) -> Result<rusqlite::Connection> {
+    let c = rusqlite::Connection::open(path)?;
+    c.pragma_update(None, "query_only", "ON")?;
+    c.pragma_update(None, "foreign_keys", "ON")?;
+    c.pragma_update(None, "busy_timeout", 5000)?;
+    Ok(c)
 }
 
 #[cfg(test)]

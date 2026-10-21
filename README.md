@@ -28,7 +28,7 @@ cargo run -p glow-collector -- --config client.toml
 - `POST /report` — 唯一上报通道（protobuf + HMAC；204/400/401/429/5xx）
 - `POST /api/v1/register` — 一次性注册码发放 `host_id/key_id/secret`
 - `POST /api/v1/admin/auth` — JWT 登录；`GET /api/v1/admin/hosts`（Bearer）
-- `GET /api/v1/status|hosts|history|alerts|incidents|uptime`
+- `GET /api/v1/status|hosts|history|alerts|incidents|uptime`（alerts 仅返回 firing；M3 前恒为空数组）
 - `GET /api/v1/export?format=csv` — text/csv 分块流式
 - `GET /healthz`、`GET /openapi.json`
 - `GET /internal/*` — 仅 service token（`x-service-token`），供未来 glow-ai 只读使用
@@ -39,19 +39,26 @@ cargo run -p glow-collector -- --config client.toml
 make fmt-check && make clippy && make test   # rust 门禁
 make web-build                              # pnpm install + build
 make smoke                                  # 端到端冒烟
+make openapi                                # 生成 openapi.json + web/src/api/generated.d.ts
 ```
 
 - MSRV：1.94（CI：stable 1.96 + 1.94 双 job）
-- 数据库：初始 Schema v1（`schema/schema.sql`，`PRAGMA user_version` 演进）；
-  **全新安装**，不兼容、不迁移旧 `stats.db`。
+- 数据库：初始 Schema v1（`schema/schema.sql`）+ 迁移 v2（`schema/migrations/002_registration_codes.sql`，
+  一次性注册码落库）；`PRAGMA user_version` 演进，服务启动时自动迁移。**全新安装**，不兼容、不迁移旧 `stats.db`。
+- OpenAPI 契约：`utoipa` DTO 为唯一 REST 契约源，`glow-server --openapi` 导出 `openapi.json`，
+  `openapi-typescript` 生成前端类型；CI 做 drift diff。
+- CI：`cargo fmt/clippy/test`（1.96 + 1.94 MSRV）、schema 初始化 + `foreign_key_check` + v2 迁移断言、
+  OpenAPI diff、`smoke.sh` + `e2e.sh`、web lint/typecheck/build。
 - 容量测试方案：`docs/CAPACITY.md`（发布前执行，非 M0/M1 门槛）。
 
 ## 里程碑
 
 M0 契约（proto/HMAC/Schema v1）✅ M1 server-core（双队列 writer/只读池/级联聚合/QueryService/ingest）✅
 M2 collector + 注册 + status/history API + 最小 SPA ✅
-M3 告警引擎/Incident/outbox（表与空列表 API 就绪，引擎待交付）◻ M4 管理 CRUD/外部探测/审计 ◻
-M5 高级前端/导出报表/healthz+metrics ◻ M6 glow-ai（Mink sidecar）◻
+（M2 收口：`/alerts`·`/incidents` 参数绑定修复、`--dev-insecure` 显式开发口令、注册码 v2 落库 + 限速、
+清理任务分批 + 聚合心跳、`read_pool_size`/`static_spa`/`max_lookback_secs` 接线、OpenAPI 契约闭环、
+旧前端配置/旧 systemd 名/调试产物拆迁）
+M3 告警引擎/Incident/outbox ◻ M4 管理 CRUD/外部探测/审计 ◻ M5 高级前端/导出报表/metrics/TLS ◻ M6 glow-ai ◻
 
 ## 许可
 

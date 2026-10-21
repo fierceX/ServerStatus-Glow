@@ -72,7 +72,7 @@ async fn aggregator_cascade_hour_and_day() {
         let tick = tick.clone();
         Arc::new(move || *tick.lock().unwrap())
     };
-    let agg = Aggregator::new(store.clone(), q.clone(), now.clone(), 1000);
+    let agg = Aggregator::new(store.clone(), q.clone(), now.clone(), 1000, 0);
 
     // 1) Minute 级（批量上限 1000/批，循环跑完）
     let mut total_min = 0;
@@ -136,7 +136,7 @@ async fn aggregator_gap_detected_from_committed() {
         let tick = tick.clone();
         Arc::new(move || *tick.lock().unwrap())
     };
-    let agg = Aggregator::new(store.clone(), q.clone(), now, 1000);
+    let agg = Aggregator::new(store.clone(), q.clone(), now, 1000, 0);
     let mut total_min = 0;
     loop {
         let n = agg.run(Granularity::Minute).await.unwrap();

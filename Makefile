@@ -1,4 +1,4 @@
-.PHONY: build test check fmt clippy web web-build clean run smoke
+.PHONY: build test check fmt clippy web web-build clean run smoke openapi
 
 build:
 	cargo build --release
@@ -30,8 +30,12 @@ web-lint:
 run:
 	cargo run -p glow-server
 
-smoke: build
+smoke:
+	cargo build --workspace
 	./scripts/smoke.sh
+
+openapi:
+	./scripts/gen-openapi.sh
 
 clean:
 	cargo clean

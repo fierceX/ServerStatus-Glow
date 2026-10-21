@@ -1,0 +1,22 @@
+# 构建上下文最小化：绝不把运行期数据/密钥/依赖目录打进镜像
+target/
+stats.db
+stats.db-*
+*.db-shm
+*.db-wal
+stats.db.bak-*
+secrets.toml
+client.toml
+client_state/
+.env
+.git/
+.gitignore
+.github/
+web/node_modules/
+web/dist/
+web/auto-imports.d.ts
+web/components.d.ts
+.DS_Store
+截屏*.png
+docs/
+$DIR/

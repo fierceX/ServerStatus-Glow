@@ -142,6 +142,16 @@ impl TypedConfig {
             }
         }
 
+        // --dev-insecure：显式填充开发默认口令（不得留空 → 否则等于空口令可登录）
+        if dev_insecure {
+            if cfg.admin_pass.is_empty() {
+                cfg.admin_pass = DEV_PASS.to_string();
+            }
+            if cfg.jwt_secret.is_empty() {
+                cfg.jwt_secret = DEV_JWT_SECRET.to_string();
+            }
+        }
+
         validate(&cfg, dev_insecure)?;
         Ok(TypedConfig {
             file: cfg,
@@ -318,6 +328,10 @@ fn apply_env(cfg: &mut ConfigFile) {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::sync::Mutex;
+
+    /// 环境变量是进程级全局状态：涉及 SSR_* 的用例必须串行。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn write_cfg(dir: &Path, content: &str) -> PathBuf {
         let p = dir.join("config.toml");
@@ -336,6 +350,21 @@ mod tests {
         );
         assert!(TypedConfig::load(&p, false).is_err());
         assert!(TypedConfig::load(&p, true).is_ok());
+    }
+
+    #[test]
+    fn dev_insecure_fills_default_credentials() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var("SSR_ADMIN_PASS");
+        std::env::remove_var("SSR_JWT_SECRET");
+        let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = write_cfg(&dir, "master_key=\"mk\"\nadmin_pass=\"\"\njwt_secret=\"\"\n");
+        let cfg = TypedConfig::load(&p, true).unwrap();
+        assert_eq!(cfg.file.admin_pass, DEV_PASS);
+        assert_eq!(cfg.file.jwt_secret, DEV_JWT_SECRET);
+        // 非 dev 模式仍必须显式配置
+        assert!(TypedConfig::load(&p, false).is_err());
     }
 
     #[test]
@@ -375,6 +404,7 @@ mod tests {
 
     #[test]
     fn env_override() {
+        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("SSR_ADMIN_PASS", "envpass");
         let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();

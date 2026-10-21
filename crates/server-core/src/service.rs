@@ -64,7 +64,7 @@ impl SqlQueryService {
 
 #[allow(clippy::too_many_arguments)]
 fn history_points_raw(
-    conn: rusqlite::Connection,
+    conn: &rusqlite::Connection,
     host_name: &str,
     host_id: i64,
     start: i64,
@@ -162,7 +162,7 @@ fn history_points_raw(
 
 #[allow(clippy::too_many_arguments)]
 fn history_points_agg(
-    conn: rusqlite::Connection,
+    conn: &rusqlite::Connection,
     host_name: &str,
     host_id: i64,
     start: i64,
@@ -473,10 +473,10 @@ impl QueryService for SqlQueryService {
                 });
                 let (points, next) = match gran {
                     Granularity::Raw => {
-                        history_points_raw(conn, &host_name, host_id, q.start, q.end, q.cursor, q.limit, q.disks)?
+                        history_points_raw(&conn, &host_name, host_id, q.start, q.end, q.cursor, q.limit, q.disks)?
                     }
                     _ => history_points_agg(
-                        conn, &host_name, host_id, q.start, q.end, gran, q.cursor, q.limit, q.disks,
+                        &conn, &host_name, host_id, q.start, q.end, gran, q.cursor, q.limit, q.disks,
                     )?,
                 };
                 Ok(HistoryWindow {
@@ -503,15 +503,12 @@ impl QueryService for SqlQueryService {
                     "SELECT st.rule_id, r.name, st.host_id, h.name, st.phase, st.condition_since,\n\
                         st.fired_at, st.last_transition_at, st.last_notified_at, st.cooldown_until,\n\
                         st.flapping_count, st.last_value, st.last_eval_ts\n\
-                     FROM alert_state st\n\
-                     JOIN alert_rules r ON r.id = st.rule_id\n\
-                     JOIN hosts h ON h.id = st.host_id\n\
-                     WHERE st.phase = 'firing'",
+                     FROM alert_state st \
+                     JOIN alert_rules r ON r.id = st.rule_id \
+                     JOIN hosts h ON h.id = st.host_id \
+                     WHERE st.phase = 'firing' AND (?1 IS NULL OR h.name = ?1)",
                 );
-                if let Some(_host) = &q.host {
-                    sql.push_str(" AND h.name = ?1");
-                }
-                let lim = q.limit.clamp(1, 1000) as i64;
+                let lim = if q.limit == 0 { 100 } else { q.limit.clamp(1, 1000) } as i64;
                 sql.push_str(" ORDER BY st.fired_at LIMIT ");
                 sql.push_str(&lim.to_string());
                 let mut stmt = conn.prepare(&sql)?;
@@ -550,13 +547,11 @@ impl QueryService for SqlQueryService {
                 .map_err(|e| ServiceError::internal(format!("incidents read panic: {e}")))??;
             tokio::task::spawn_blocking(move || -> Result<Vec<Incident>> {
                 let mut sql = String::from(
-                    "SELECT id, host_id, host_name, host_meta_json, kind, severity, started_at,\n\
-                        ended_at, rule_id, detail_json, ai_summary FROM incidents",
+                    "SELECT id, host_id, host_name, host_meta_json, kind, severity, started_at,\
+                        ended_at, rule_id, detail_json, ai_summary FROM incidents \
+                     WHERE (?1 IS NULL OR host_name = ?1)",
                 );
-                if let Some(_host) = &q.host {
-                    sql.push_str(" WHERE host_name = ?1");
-                }
-                let lim = q.limit.clamp(1, 1000) as i64;
+                let lim = if q.limit == 0 { 100 } else { q.limit.clamp(1, 1000) } as i64;
                 sql.push_str(" ORDER BY started_at DESC LIMIT ");
                 sql.push_str(&lim.to_string());
                 sql.push_str(" OFFSET ");

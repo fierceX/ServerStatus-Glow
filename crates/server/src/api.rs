@@ -3,7 +3,7 @@
 //! CORS：同源或显式白名单（移除旧 `CORS Any`）。
 
 use axum::body::Body;
-use axum::extract::{Query, State};
+use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema};
 
+use crate::dto::*;
+
 pub type AppState = Arc<AppInner>;
 
 pub struct AppInner {
@@ -20,10 +22,47 @@ pub struct AppInner {
     pub registry: Registry,
     pub query: SqlQueryService,
     pub store: Arc<SqliteStore>,
+    pub health: Arc<glow_server_core::Health>,
     pub jwt_secret: Vec<u8>,
     pub admin_user: String,
     pub admin_pass: String,
     pub internal_token: String,
+    /// 注册接口限速（设计 §7.4：一次性注册码 + 限速），按来源 IP。
+    pub register_rate: RateLimiter,
+    /// `static_spa=false`：不提供 SPA fallback（仅 API）。
+    pub static_spa: bool,
+}
+
+/// 极简令牌桶（按 IP、固定时间窗）：防注册码爆破/滥用。
+pub struct RateLimiter {
+    limit: usize,
+    window: std::time::Duration,
+    hits: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, std::collections::VecDeque<std::time::Instant>>>,
+}
+
+impl RateLimiter {
+    pub fn new(limit: usize, window_secs: u64) -> RateLimiter {
+        RateLimiter {
+            limit: limit.max(1),
+            window: std::time::Duration::from_secs(window_secs.max(1)),
+            hits: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// 允许则记录一次并返回 true。
+    pub fn allow(&self, ip: std::net::IpAddr) -> bool {
+        let now = std::time::Instant::now();
+        let mut hits = self.hits.lock().expect("rate limiter poisoned");
+        let q = hits.entry(ip).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
+            q.pop_front();
+        }
+        if q.len() >= self.limit {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
 }
 
 // ---------- DTO ----------
@@ -77,9 +116,34 @@ pub struct Health {
         api_export,
         healthz
     ),
-    components(schemas(RegisterReq, RegisterResp, AdminAuthReq, AdminAuthResp, Health))
+    components(schemas(
+        RegisterReq,
+        RegisterResp,
+        AdminAuthReq,
+        AdminAuthResp,
+        Health,
+        StatusResponse,
+        HostSnapshotDto,
+        DiskDto,
+        NetQualityDto,
+        CustomMetricDto,
+        SysInfoDto,
+        HostMetaDto,
+        HistoryPointDto,
+        HistoryWindowDto,
+        AlertStateDto,
+        IncidentDto,
+        UptimeReportDto
+    ))
 )]
 pub struct ApiDoc;
+
+/// 导出 OpenAPI JSON（`glow-server --openapi`，CI 用它生成前端类型并做 diff）。
+pub fn openapi_json() -> String {
+    ApiDoc::openapi()
+        .to_json()
+        .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
+}
 
 pub fn router(state: AppState) -> Router {
     let public = Router::new()
@@ -113,7 +177,7 @@ pub fn router(state: AppState) -> Router {
         .merge(public)
         .merge(admin)
         .merge(internal)
-        .fallback(static_handler)
+        .fallback(static_or_404)
         .with_state(state)
 }
 
@@ -268,9 +332,16 @@ async fn report(State(state): State<AppState>, headers: HeaderMap, body: axum::b
     }
 }
 
-/// POST /api/v1/register — 一次性注册码
+/// POST /api/v1/register — 一次性注册码（v2：落库消费；按 IP 限速）
 #[utoipa::path(post, path = "/api/v1/register", request_body = RegisterReq, responses((status = 200, body = RegisterResp)))]
-async fn register(State(state): State<AppState>, Json(req): Json<RegisterReq>) -> Response {
+async fn register(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    Json(req): Json<RegisterReq>,
+) -> Response {
+    if !state.register_rate.allow(addr.ip()) {
+        return (StatusCode::TOO_MANY_REQUESTS, "register rate limited").into_response();
+    }
     match state.registry.register(&req.code, req.name.as_deref()).await {
         Ok(r) => (StatusCode::OK, Json(r)).into_response(),
         Err(e) => match e {
@@ -294,26 +365,33 @@ async fn admin_auth(State(state): State<AppState>, Json(req): Json<AdminAuthReq>
 }
 
 /// GET /api/v1/admin/hosts（JWT）
-#[utoipa::path(get, path = "/api/v1/admin/hosts", responses((status = 200)))]
+#[utoipa::path(get, path = "/api/v1/admin/hosts", responses((status = 200, body = [HostMetaDto])))]
 async fn admin_hosts(State(state): State<AppState>) -> Response {
     match state.query.hosts_meta(&HostFilter::default()).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => (
+            StatusCode::OK,
+            Json(v.iter().map(HostMetaDto::from).collect::<Vec<_>>()),
+        )
+            .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
 /// GET /api/v1/status
-#[utoipa::path(get, path = "/api/v1/status", responses((status = 200)))]
+#[utoipa::path(get, path = "/api/v1/status", responses((status = 200, body = StatusResponse)))]
 async fn api_status(State(state): State<AppState>) -> Response {
     match state.query.current_snapshot().await {
         Ok(snaps) => {
             let updated = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
+                .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             (
                 StatusCode::OK,
-                Json(serde_json::json!({ "updated": updated, "servers": snaps })),
+                Json(StatusResponse {
+                    updated,
+                    servers: snaps.iter().map(HostSnapshotDto::from).collect(),
+                }),
             )
                 .into_response()
         }
@@ -322,16 +400,20 @@ async fn api_status(State(state): State<AppState>) -> Response {
 }
 
 /// GET /api/v1/hosts
-#[utoipa::path(get, path = "/api/v1/hosts", responses((status = 200)))]
+#[utoipa::path(get, path = "/api/v1/hosts", responses((status = 200, body = [HostMetaDto])))]
 async fn api_hosts(State(state): State<AppState>) -> Response {
     match state.query.hosts_meta(&HostFilter::default()).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => (
+            StatusCode::OK,
+            Json(v.iter().map(HostMetaDto::from).collect::<Vec<_>>()),
+        )
+            .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
 /// GET /api/v1/history
-#[utoipa::path(get, path = "/api/v1/history", responses((status = 200)))]
+#[utoipa::path(get, path = "/api/v1/history", responses((status = 200, body = HistoryWindowDto)))]
 async fn api_history(State(state): State<AppState>, Query(p): Query<HistoryParams>) -> Response {
     let gran = p.granularity.map(Granularity::from_secs);
     let q = HistoryQuery {
@@ -344,7 +426,7 @@ async fn api_history(State(state): State<AppState>, Query(p): Query<HistoryParam
         limit: p.limit,
     };
     match state.query.history(q).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => (StatusCode::OK, Json(HistoryWindowDto::from(&v))).into_response(),
         Err(e) => match e {
             ServiceError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
             other => (StatusCode::BAD_REQUEST, other.to_string()).into_response(),
@@ -353,25 +435,33 @@ async fn api_history(State(state): State<AppState>, Query(p): Query<HistoryParam
 }
 
 /// GET /api/v1/alerts
-#[utoipa::path(get, path = "/api/v1/alerts", responses((status = 200)))]
+#[utoipa::path(get, path = "/api/v1/alerts", responses((status = 200, body = [AlertStateDto])))]
 async fn api_alerts(State(state): State<AppState>) -> Response {
     match state.query.list_alerts(&AlertQuery::default()).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => (
+            StatusCode::OK,
+            Json(v.iter().map(AlertStateDto::from).collect::<Vec<_>>()),
+        )
+            .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
 /// GET /api/v1/incidents
-#[utoipa::path(get, path = "/api/v1/incidents", responses((status = 200)))]
+#[utoipa::path(get, path = "/api/v1/incidents", responses((status = 200, body = [IncidentDto])))]
 async fn api_incidents(State(state): State<AppState>) -> Response {
     match state.query.list_incidents(&IncidentQuery::default()).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => (
+            StatusCode::OK,
+            Json(v.iter().map(IncidentDto::from).collect::<Vec<_>>()),
+        )
+            .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
 /// GET /api/v1/uptime?host=&range=day|month|year
-#[utoipa::path(get, path = "/api/v1/uptime", responses((status = 200)))]
+#[utoipa::path(get, path = "/api/v1/uptime", responses((status = 200, body = UptimeReportDto)))]
 async fn api_uptime(State(state): State<AppState>, Query(p): Query<UptimeParams>) -> Response {
     let range = match p.range.as_deref() {
         Some("month") => UptimeRange::Month,
@@ -379,7 +469,7 @@ async fn api_uptime(State(state): State<AppState>, Query(p): Query<UptimeParams>
         _ => UptimeRange::Day,
     };
     match state.query.uptime(UptimeQuery { host: p.host, range }).await {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => (StatusCode::OK, Json(UptimeReportDto::from(&v))).into_response(),
         Err(e) => match e {
             ServiceError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()).into_response(),
             other => (StatusCode::BAD_REQUEST, other.to_string()).into_response(),
@@ -413,33 +503,29 @@ async fn api_export(State(state): State<AppState>, Query(p): Query<HistoryParams
     }
 }
 
-/// GET /healthz
+/// GET /healthz — DB 可读 + 聚合心跳新鲜（设计 §3.9：DB 可写/聚合心跳）
 #[utoipa::path(get, path = "/healthz", responses((status = 200, body = Health)))]
 async fn healthz(State(state): State<AppState>) -> Response {
-    let ok = state
+    let db_ok = state
         .store
         .read()
         .map(|c| c.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).is_ok())
         .unwrap_or(false);
-    if ok {
-        (
-            StatusCode::OK,
-            Json(Health {
-                ok: true,
-                version: env!("CARGO_PKG_VERSION").into(),
-            }),
-        )
-            .into_response()
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(Health {
-                ok: false,
-                version: env!("CARGO_PKG_VERSION").into(),
-            }),
-        )
-            .into_response()
-    }
+    let now = glow_server_core::time::now_seconds();
+    // 聚合 tick 默认 60s：超过 5 个周期无心跳视为异常（启动初期 never → 不判失败）
+    let ok = db_ok && state.health.agg_fresh(now, 300);
+    (
+        if ok {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        Json(Health {
+            ok,
+            version: env!("CARGO_PKG_VERSION").into(),
+        }),
+    )
+        .into_response()
 }
 
 async fn openapi() -> Response {
@@ -479,6 +565,13 @@ fn static_root() -> Option<std::path::PathBuf> {
     candidates.push(std::path::PathBuf::from("web/dist"));
     candidates.push(std::path::PathBuf::from("/usr/share/glow/web"));
     candidates.into_iter().find(|p| p.join("index.html").is_file())
+}
+
+async fn static_or_404(State(state): State<AppState>, uri: axum::http::Uri) -> Response {
+    if !state.static_spa {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
+    static_handler(uri).await
 }
 
 async fn static_handler(uri: axum::http::Uri) -> Response {

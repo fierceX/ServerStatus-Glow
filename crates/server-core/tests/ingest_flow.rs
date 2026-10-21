@@ -21,7 +21,7 @@ async fn schema_contract_empty_db() {
     let store = SqliteStore::open_ephemeral().unwrap();
     let conn = store.read().unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 1, "schema init must set user_version=1");
+    assert_eq!(version, 2, "schema init must migrate to v2 (registration_codes)");
     // 外键契约：foreign_key_check 必须无违反
     let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
     let violations: Vec<i64> = stmt
@@ -42,6 +42,7 @@ async fn schema_contract_empty_db() {
         "alert_state",
         "incidents",
         "notification_outbox",
+        "registration_codes",
     ] {
         let n: i64 = conn
             .query_row(
@@ -65,7 +66,8 @@ async fn ingest_full_flow() {
     let store = Arc::new(SqliteStore::open_ephemeral().unwrap());
     let writer = store.open_writer().unwrap();
     let (queue, handle) = WriteQueue::spawn(writer, 64, 64);
-    let registry = Registry::new(queue.clone(), vec!["code-1".into()], b"master-key-123");
+    let registry = Registry::new(queue.clone(), b"master-key-123");
+    registry.seed_codes(&["code-1".into()]).await.unwrap();
     let ing = IngestService::new(store.clone(), queue, b"master-key-123");
 
     let reg = registry.register("code-1", Some("h1")).await.unwrap();
@@ -190,7 +192,8 @@ async fn key_rotation_seq_collision_handled() {
     let store = Arc::new(SqliteStore::open_ephemeral().unwrap());
     let writer = store.open_writer().unwrap();
     let (queue, handle) = WriteQueue::spawn(writer, 64, 64);
-    let registry = Registry::new(queue.clone(), vec!["code-1".into(), "code-2".into()], b"mk");
+    let registry = Registry::new(queue.clone(), b"mk");
+    registry.seed_codes(&["code-1".into(), "code-2".into()]).await.unwrap();
     let ing = IngestService::new(store.clone(), queue, b"mk");
 
     let ts = now();
