@@ -1103,6 +1103,8 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 | 前端管理页 / 高级前端 | ✅（P2 除外） | hash 路由 仪表盘/告警/状态页/管理；搜索+分组过滤；告警面板/事故时间线；主机详情抽屉；管理 CRUD；暗色模式；dataZoom；i18n/PWA 后置 |
 | vnStat 月流量（可选） | ✅ | 协议 v27-31；客户端 `crates/collector/src/vnstat.rs`（JSON/文本、多接口、缓存线程）；schema v4 `vnstat_monthly`；`servers[].vnstat`；`scripts/vnstat-e2e.sh` |
 | 交叉构建 | ✅ | `make cross`：x86_64-unknown-linux-musl（静态 ELF）+ x86_64-unknown-freebsd（FreeBSD 14 ELF）；FreeBSD 采集器改为 sysctl/getifaddrs/getfsstat 原生实现，去掉 sysinfo 依赖 |
+| ZFS 展示口径 | ✅ | FreeBSD/Linux 检测到 ZFS 时改用 `zpool list -Hp` 的**池级**容量，跳过数据集挂载点（`zpool` 不可用则告警一次并跳过数据集） |
+| OS 图标 | ✅ | `web/public/image/os/*.svg` 来自 `ServerStatus-Theme-Glow/public/image/os`；`labels.os` → `sys_info.os_name` 回退映射，仅图标 |
 | M6 glow-ai | 本期不做 | 需单独确认 |
 | M5 metrics / 导出 / TLS / 前端能力 | 待开始 | |
 | M6 glow-ai | 本期不做 | 设计 §9；需单独确认 |

@@ -75,6 +75,11 @@ make cross                                  # 交叉构建 Linux musl + FreeBSD�
   `brew install zig`、`cargo install cargo-zigbuild`；产物在 `target/<triple>/release/`。
 - Linux musl 为**静态** ELF；FreeBSD 产物为 `FreeBSD 14` ELF，仅依赖 `libc.so.7/libm.so.5/libthr.so.3`
   （采集器 FreeBSD 实现走 `sysctl/getifaddrs/getfsstat`，不链接 `libkvm/libgeom/libdevstat` 等系统库）。
+- **ZFS 统计口径**：FreeBSD（以及 Linux 上检测到 ZFS 时）用 `zpool list -Hp -o name,size,allocated,free,health`
+  显示**存储池**（mount=池名，fs=zfs），并跳过 `getfsstat/sysinfo` 返回的 **数据集** 挂载点
+  （否则会显示 `/pool/dataset1` 等一堆条目且容量含义混淆）。`zpool` 不可用时只告警一次并跳过数据集，不展示错误数据。
+- **OS 图标**：`web/public/image/os/*.svg`（取自 `../ServerStatus-Theme-Glow/public/image/os`），
+  前端按 `labels.os` → 否则 `sys_info.os_name` 映射到文件名；仅使用图标资源，不做 emoji 替代。
 
 - MSRV：1.94（CI：stable 1.96 + 1.94 双 job）
 - 数据库：初始 Schema v1（`schema/schema.sql`）+ 迁移 v2（注册码落库）/v3（`alert_transitions` 自增修复）/

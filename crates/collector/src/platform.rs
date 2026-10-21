@@ -1,8 +1,9 @@
 //! 平台采集（设计 §10）：`Collector` trait；sysinfo 0.39 跨平台（linux/macos/freebsd/windows），
 //! TUPD 修正（Linux 真实线程数 /proc/<pid>/status 聚合；FreeBSD netstat|ps；其余 0）。
 
+use glow_protocol::pb::DiskInfo;
 #[cfg(not(target_os = "freebsd"))]
-use glow_protocol::pb::{DiskInfo, ReportRequest, SysInfo};
+use glow_protocol::pb::{ReportRequest, SysInfo};
 #[cfg(not(target_os = "freebsd"))]
 use std::collections::HashSet;
 
@@ -140,6 +141,19 @@ impl Collector {
             });
         }
 
+        // Linux 上若存在 ZFS：用 zpool 池级数据替换数据集挂载点（与 FreeBSD 口径一致）
+        #[cfg(target_os = "linux")]
+        {
+            let has_zfs = disks.iter().any(|d| d.fs == "zfs");
+            if has_zfs {
+                let pools = zpool_pools();
+                if !pools.is_empty() {
+                    disks.retain(|d| d.fs != "zfs");
+                    disks.splice(0..0, pools);
+                }
+            }
+        }
+
         self.networks.refresh(false);
         let (mut total_in, mut total_out) = (0_u64, 0_u64);
         for (name, data) in &self.networks {
@@ -218,6 +232,63 @@ impl Collector {
             ..Default::default()
         }
     }
+}
+
+/// zpool 池级容量（设计/旧版经验：ZFS 必须用 `zpool list` 统计**存储池**，
+/// 不能用 getfsstat/sysinfo 的 **数据集** 挂载点，否则会显示一堆 `/mypool/xxx` 数据集且容量含义错误）。
+///
+/// 仅解析 `zpool list -Hp -o name,size,allocated,free,health`：
+/// -H 无表头、-p 精确字节；size=池总容量，allocated=已分配，free=可用。
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn zpool_pools() -> Vec<DiskInfo> {
+    let candidates: &[&str] = if cfg!(target_os = "freebsd") {
+        &["/sbin/zpool", "/usr/local/sbin/zpool", "/usr/local/bin/zpool", "zpool"]
+    } else {
+        &["/sbin/zpool", "/usr/sbin/zpool", "/usr/local/sbin/zpool", "zpool"]
+    };
+    for cmd in candidates {
+        if let Ok(out) = std::process::Command::new(cmd)
+            .args(["-Hp", "-o", "name,size,allocated,free,health"])
+            .output()
+        {
+            if out.status.success() && !out.stdout.is_empty() {
+                let pools = parse_zpool_list(&String::from_utf8_lossy(&out.stdout));
+                if !pools.is_empty() {
+                    return pools;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// 解析 `zpool list -Hp`（tab 分隔）。非法/全零行跳过。
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn parse_zpool_list(text: &str) -> Vec<DiskInfo> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let (Ok(total), Ok(used), Ok(free)) = (cols[1].parse::<u64>(), cols[2].parse::<u64>(), cols[3].parse::<u64>())
+        else {
+            continue;
+        };
+        if total == 0 {
+            continue;
+        }
+        out.push(DiskInfo {
+            mount: cols[0].to_string(),
+            fs: "zfs".to_string(),
+            total,
+            used,
+            free,
+        });
+    }
+    out
 }
 
 /// 连接数/进程数/线程数（设计 §10：修复线程数 = 真实线程）。
@@ -327,3 +398,24 @@ fn mac_threads() -> u32 {
 
 #[cfg(target_os = "freebsd")]
 pub use crate::platform_freebsd::Collector;
+
+#[cfg(test)]
+mod zpool_tests {
+    use super::*;
+
+    #[test]
+    fn parses_pool_rows_and_skips_bad_lines() {
+        let text = "zroot\t500107862016\t1234567890\t480000000000\tONLINE\n\
+                    mypool\t3999750066176\t2000000000000\t1999750066176\tONLINE\n\
+                    broken\tnotanumber\t1\t2\tONLINE\n\
+                    empty\t0\t0\t0\tONLINE\n";
+        let pools = parse_zpool_list(text);
+        assert_eq!(pools.len(), 2);
+        assert_eq!(pools[0].mount, "zroot");
+        assert_eq!(pools[0].fs, "zfs");
+        assert_eq!(pools[0].total, 500107862016);
+        assert_eq!(pools[0].used, 1234567890);
+        assert_eq!(pools[1].mount, "mypool");
+        assert_eq!(pools[1].free, 1999750066176);
+    }
+}

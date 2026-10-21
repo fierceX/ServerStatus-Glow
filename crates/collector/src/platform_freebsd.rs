@@ -15,7 +15,10 @@ use crate::platform::{SysSample, EXPECT_FS};
 use glow_protocol::pb::{DiskInfo, ReportRequest, SysInfo};
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
+use std::sync::Once;
 use std::time::Instant;
+
+static ZFS_WARN: Once = Once::new();
 
 pub struct Collector {
     iface: Vec<String>,
@@ -312,7 +315,11 @@ fn cstr_arr<const N: usize>(arr: &[libc::c_char; N]) -> String {
     String::from_utf8_lossy(&bytes).to_string()
 }
 
+/// 磁盘：ZFS 使用 `zpool list` 的**池级**容量；非 ZFS 使用 `getfsstat`。
+/// 若存在 ZFS 但 `zpool` 不可用：**跳过数据集**（避免展示 /pool/xxx 数据集造成误导）并只告警一次。
 fn disks() -> Vec<DiskInfo> {
+    let mut out = crate::platform::zpool_pools();
+    let mut zfs_datasets = false;
     // 先取数量，再分配缓冲
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count <= 0 {
@@ -332,9 +339,12 @@ fn disks() -> Vec<DiskInfo> {
     unsafe { buf.set_len(n as usize) };
 
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
     for fs in buf {
         let fstype = cstr_arr(&fs.f_fstypename).to_lowercase();
+        if fstype == "zfs" {
+            zfs_datasets = true;
+            continue; // ZFS 由 zpool 池级统计处理
+        }
         if !EXPECT_FS.contains(&fstype.as_str()) {
             continue;
         }
@@ -350,6 +360,13 @@ fn disks() -> Vec<DiskInfo> {
             total,
             used: total.saturating_sub(free),
             free,
+        });
+    }
+    if zfs_datasets && !out.iter().any(|d| d.fs == "zfs") {
+        ZFS_WARN.call_once(|| {
+            tracing::warn!(
+                "zfs datasets detected but `zpool list` unavailable/failed; datasets are skipped to avoid misleading per-dataset capacity (check /sbin/zpool in PATH/permissions)"
+            );
         });
     }
     out

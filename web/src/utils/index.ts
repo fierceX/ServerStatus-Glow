@@ -50,8 +50,42 @@ export function locationOf(server: HostSnapshot): string {
   return String((server.meta as Record<string, unknown>)?.location ?? '')
 }
 
+/**
+ * OS 图标名（对应 `web/public/image/os/<name>.svg`）：
+ * 1. 主机标签 `labels.os` 优先（可写 archlinux/arch/pi/…）；
+ * 2. 否则用采集器上报的 `sys_info.os_name`（linux/macos/freebsd/windows/android）。
+ * 未知名称返回 ''（不渲染图标，避免 404）。
+ */
 export function osOf(server: HostSnapshot): string {
-  return labelsOf(server).os ?? ''
+  const raw = (labelsOf(server).os || server.sys_info?.os_name || '').toLowerCase().trim()
+  return normalizeOs(raw)
+}
+
+const OS_ALIASES: Record<string, string> = {
+  darwin: 'macos',
+  osx: 'macos',
+  mac: 'macos',
+  pi: 'raspberry',
+  raspberrypi: 'raspberry',
+  rhel: 'centos',
+  redhat: 'centos',
+  rocky: 'centos',
+  alma: 'centos',
+  almalinux: 'centos',
+  window: 'windows',
+  win: 'windows',
+}
+
+const OS_KNOWN = new Set([
+  'linux', 'ubuntu', 'debian', 'centos', 'arch', 'archlinux',
+  'freebsd', 'macos', 'windows', 'android', 'raspberry',
+])
+
+export function normalizeOs(name: string): string {
+  if (!name)
+    return ''
+  const mapped = OS_ALIASES[name] ?? name
+  return OS_KNOWN.has(mapped) ? mapped : ''
 }
 
 /** 运行时长（由 sys_info.boot_time 计算；无数据返回 '—'） */

@@ -41,7 +41,7 @@
       <img
         v-if="os"
         :src="`/image/os/${os}.svg`" :alt="`${os} os`"
-        class="h-4 inline-block rounded-sm"
+        class="h-4 w-4 inline-block rounded-sm"
       >
       {{ server.alias || server.name }}
     </div>
