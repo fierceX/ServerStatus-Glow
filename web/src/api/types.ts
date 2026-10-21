@@ -95,3 +95,119 @@ export interface StatusResponse {
   updated: number
   servers: HostSnapshot[]
 }
+
+// ---------- M3/M4：告警 / 事故 / 可用性 / 管理 ----------
+
+export interface AlertState {
+  rule_id: number
+  rule_name: string
+  host_id: number
+  host_name: string
+  phase: string
+  condition_since?: number | null
+  fired_at?: number | null
+  last_transition_at?: number | null
+  last_notified_at?: number | null
+  cooldown_until?: number | null
+  flapping_count: number
+  last_value?: number | null
+  last_eval_ts?: number | null
+}
+
+export interface Incident {
+  id: number
+  host_id?: number | null
+  host_name: string
+  host_meta_json: Record<string, unknown>
+  kind: string
+  severity: string
+  started_at: number
+  ended_at?: number | null
+  rule_id?: number | null
+  detail_json: Record<string, unknown>
+  ai_summary?: string | null
+}
+
+export interface UptimeReport {
+  host: string
+  range: string
+  granularity: number
+  total_buckets: number
+  up_buckets: number
+  ratio: number
+  mttr_secs?: number | null
+  mtbf_secs?: number | null
+  downtime_secs: number
+  incident_count: number
+}
+
+export interface Rule {
+  id: number
+  name: string
+  metric: string
+  op: string
+  threshold: number
+  duration_secs: number
+  severity: string
+  enabled: boolean
+  host_scope: string
+  channels: string[]
+  updated_at: number
+}
+
+export interface RuleReq {
+  name: string
+  metric: string
+  op: string
+  threshold: number
+  duration_secs?: number
+  severity?: string
+  enabled?: boolean
+  host_scope?: string
+  channels?: string[]
+}
+
+export interface TimeWindow {
+  id: number
+  scope: string
+  starts_at: number
+  ends_at: number
+  reason: string
+  created_by: string
+}
+
+export interface TimeWindowReq {
+  scope: string
+  starts_at: number
+  ends_at: number
+  reason?: string
+  created_by?: string
+}
+
+export interface ProbeLatest {
+  id: string
+  kind: string
+  target: string
+  enabled: boolean
+  ts?: number | null
+  ok?: boolean | null
+  latency_ms?: number | null
+  status_code?: number | null
+  detail_json?: Record<string, unknown> | null
+}
+
+export interface User {
+  id: number
+  username: string
+  role: string
+  group_scope: string
+  created_at: number
+}
+
+export interface AuditEntry {
+  id: number
+  actor: string
+  action: string
+  target: string
+  ts: number
+}

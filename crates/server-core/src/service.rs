@@ -756,3 +756,129 @@ impl QueryService for InMemoryQueryService {
         )
     }
 }
+
+impl SqlQueryService {
+    /// 导出 CSV（设计 §3.8）：`history`（默认）/`disks`/`net_quality`/`custom`。
+    ///
+    /// disks/net_quality/custom 需要 `host`；单次最多 5000 行（v1 够用，后续可改游标流）。
+    pub fn export_kind(&self, q: HistoryQuery, kind: &str) -> BoxFuture<'_, Result<ByteStream>> {
+        let kind = kind.to_string();
+        let store = self.store.clone();
+        Box::pin(async move {
+            match kind.as_str() {
+                "history" | "" => self.export_csv(q).await,
+                "disks" | "net_quality" | "custom" => {
+                    let Some(host) = q.host.clone().filter(|h| !h.is_empty()) else {
+                        return Err(ServiceError::invalid("host is required for this export kind"));
+                    };
+                    let (start, end) = (q.start, q.end);
+                    let kind2 = kind.clone();
+                    let csv = tokio::task::spawn_blocking(move || -> Result<String> {
+                        let conn = store.read()?;
+                        let mut out = String::new();
+                        match kind2.as_str() {
+                            "disks" => {
+                                out.push_str("host,ts,mount,fs,total,used,free\n");
+                                let mut stmt = conn.prepare(
+                                    "SELECT h.name, d.ts, d.mount, d.fs, d.total, d.used, d.free
+                                     FROM disk_snapshots d JOIN hosts h ON h.id=d.host_id
+                                     WHERE h.name=?1 AND d.ts>=?2 AND d.ts<=?3
+                                     ORDER BY d.ts LIMIT 5000",
+                                )?;
+                                let rows = stmt.query_map(rusqlite::params![host.as_str(), start, end], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, i64>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, String>(3)?,
+                                        r.get::<_, Option<i64>>(4)?,
+                                        r.get::<_, Option<i64>>(5)?,
+                                        r.get::<_, Option<i64>>(6)?,
+                                    ))
+                                })?;
+                                for row in rows {
+                                    let (h, ts, mount, fs, total, used, free) = row?;
+                                    out.push_str(&format!(
+                                        "{},{ts},{},{},{},{},{}\n",
+                                        escape_csv(&h),
+                                        escape_csv(&mount),
+                                        escape_csv(&fs),
+                                        opt_i(total),
+                                        opt_i(used),
+                                        opt_i(free)
+                                    ));
+                                }
+                            }
+                            "net_quality" => {
+                                out.push_str("host,ts,carrier,latency_ms,loss_rate\n");
+                                let mut stmt = conn.prepare(
+                                    "SELECT h.name, n.ts, n.carrier, n.latency_ms, n.loss_rate
+                                     FROM net_quality n JOIN hosts h ON h.id=n.host_id
+                                     WHERE h.name=?1 AND n.ts>=?2 AND n.ts<=?3
+                                     ORDER BY n.ts LIMIT 5000",
+                                )?;
+                                let rows = stmt.query_map(rusqlite::params![host.as_str(), start, end], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, i64>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, Option<f64>>(3)?,
+                                        r.get::<_, Option<f64>>(4)?,
+                                    ))
+                                })?;
+                                for row in rows {
+                                    let (h, ts, carrier, lat, loss) = row?;
+                                    out.push_str(&format!(
+                                        "{},{ts},{},{},{}\n",
+                                        escape_csv(&h),
+                                        escape_csv(&carrier),
+                                        fmt_opt(lat),
+                                        fmt_opt(loss)
+                                    ));
+                                }
+                            }
+                            _ => {
+                                out.push_str("host,ts,key,value\n");
+                                let mut stmt = conn.prepare(
+                                    "SELECT h.name, c.ts, c.key, c.value
+                                     FROM custom_metrics_raw c JOIN hosts h ON h.id=c.host_id
+                                     WHERE h.name=?1 AND c.ts>=?2 AND c.ts<=?3
+                                     ORDER BY c.ts LIMIT 5000",
+                                )?;
+                                let rows = stmt.query_map(rusqlite::params![host.as_str(), start, end], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, i64>(1)?,
+                                        r.get::<_, String>(2)?,
+                                        r.get::<_, Option<f64>>(3)?,
+                                    ))
+                                })?;
+                                for row in rows {
+                                    let (h, ts, key, value) = row?;
+                                    out.push_str(&format!(
+                                        "{},{ts},{},{}\n",
+                                        escape_csv(&h),
+                                        escape_csv(&key),
+                                        fmt_opt(value)
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(out)
+                    })
+                    .await
+                    .map_err(|e| ServiceError::internal(format!("export panic: {e}")))??;
+                    let stream = stream::once(async move { Ok(Bytes::from(csv)) });
+                    Ok(Box::pin(stream) as ByteStream)
+                }
+                other => Err(ServiceError::invalid(format!(
+                    "unsupported export kind {other} (history|disks|net_quality|custom)"
+                ))),
+            }
+        })
+    }
+}
+
+fn opt_i(v: Option<i64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}

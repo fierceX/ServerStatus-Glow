@@ -35,6 +35,8 @@ pub struct AppInner {
     pub register_rate: RateLimiter,
     /// `static_spa=false`：不提供 SPA fallback（仅 API）。
     pub static_spa: bool,
+    pub metrics: Arc<crate::metrics::Metrics>,
+    pub db_path: Option<std::path::PathBuf>,
 }
 
 /// 极简令牌桶（按 IP、固定时间窗）：防注册码爆破/滥用。
@@ -119,6 +121,7 @@ pub struct Health {
         api_uptime,
         api_export,
         healthz,
+        metrics,
         admin_rules_list,
         admin_rules_create,
         admin_rules_update,
@@ -139,6 +142,7 @@ pub struct Health {
         admin_users_api_key,
         admin_audit_list,
         api_probes,
+        api_maintenance,
         admin_probes_list,
         admin_probes_upsert,
         admin_probes_delete
@@ -197,6 +201,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/incidents", get(api_incidents))
         .route("/api/v1/uptime", get(api_uptime))
         .route("/api/v1/probes", get(api_probes))
+        .route("/api/v1/maintenance", get(api_maintenance))
         .route("/api/v1/export", get(api_export))
         .route("/api/v1/register", post(register))
         .route("/api/v1/admin/auth", post(admin_auth));
@@ -244,6 +249,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/report", post(report))
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
         .route("/openapi.json", get(openapi))
         .merge(public)
         .merge(admin)
@@ -266,6 +272,9 @@ pub struct HistoryParams {
     pub cursor: Option<i64>,
     #[serde(default = "default_limit")]
     pub limit: u32,
+    /// 导出类型：history|disks|net_quality|custom（仅 /export 使用）
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 fn default_limit() -> u32 {
@@ -323,6 +332,28 @@ pub struct AdminActor {
 impl AdminActor {
     pub fn is_admin(&self) -> bool {
         self.role == "admin"
+    }
+}
+
+/// 可选的客户端 IP（TLS 路径由 hyper 直接从 socket 读取，无 `ConnectInfo`）。
+pub struct ClientIp(pub Option<std::net::IpAddr>);
+
+impl<S> axum::extract::FromRequestParts<S> for ClientIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        Ok(ClientIp(
+            parts
+                .extensions
+                .get::<ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| c.0.ip()),
+        ))
     }
 }
 
@@ -456,32 +487,40 @@ async fn report(State(state): State<AppState>, headers: HeaderMap, body: axum::b
         return (StatusCode::BAD_REQUEST, "missing auth headers").into_response();
     }
     match state.ingest.ingest(&body, &ih).await {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => match e {
-            ServiceError::QueueFull => (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, "1")],
-                "queue full",
-            )
-                .into_response(),
-            ServiceError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, e.to_string()).into_response(),
-            ServiceError::Invalid(_) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-            other => {
-                tracing::error!(error = %other, "ingest failed");
-                (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()).into_response()
+        Ok(_) => {
+            use std::sync::atomic::Ordering;
+            state.metrics.ingest_ok.fetch_add(1, Ordering::Relaxed);
+            state.health.mark_ingest(glow_server_core::time::now_seconds());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => {
+            use std::sync::atomic::Ordering;
+            state.metrics.ingest_err.fetch_add(1, Ordering::Relaxed);
+            match e {
+                ServiceError::QueueFull => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, "1")],
+                    "queue full",
+                )
+                    .into_response(),
+                ServiceError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, e.to_string()).into_response(),
+                ServiceError::Invalid(_) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+                other => {
+                    tracing::error!(error = %other, "ingest failed");
+                    (StatusCode::INTERNAL_SERVER_ERROR, other.to_string()).into_response()
+                }
             }
-        },
+        }
     }
 }
 
 /// POST /api/v1/register — 一次性注册码（v2：落库消费；按 IP 限速）
 #[utoipa::path(post, path = "/api/v1/register", request_body = RegisterReq, responses((status = 200, body = RegisterResp)))]
-async fn register(
-    State(state): State<AppState>,
-    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    Json(req): Json<RegisterReq>,
-) -> Response {
-    if !state.register_rate.allow(addr.ip()) {
+async fn register(State(state): State<AppState>, client: ClientIp, Json(req): Json<RegisterReq>) -> Response {
+    let ip = client
+        .0
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    if !state.register_rate.allow(ip) {
         return (StatusCode::TOO_MANY_REQUESTS, "register rate limited").into_response();
     }
     match state.registry.register(&req.code, req.name.as_deref()).await {
@@ -660,7 +699,8 @@ async fn api_export(State(state): State<AppState>, Query(p): Query<HistoryParams
         cursor: p.cursor,
         limit: p.limit,
     };
-    match state.query.export_csv(q).await {
+    let kind = p.kind.clone().unwrap_or_else(|| "history".into());
+    match state.query.export_kind(q, &kind).await {
         Ok(stream) => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
@@ -694,6 +734,18 @@ async fn healthz(State(state): State<AppState>) -> Response {
             version: env!("CARGO_PKG_VERSION").into(),
         }),
     )
+        .into_response()
+}
+
+/// GET /metrics — Prometheus 文本
+#[utoipa::path(get, path = "/metrics", responses((status = 200, content_type = "text/plain")))]
+async fn metrics(State(state): State<AppState>) -> Response {
+    let body = state.metrics.render(&state.health, state.db_path.as_deref());
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
+        .body(Body::from(body))
+        .unwrap()
         .into_response()
 }
 
@@ -1406,6 +1458,38 @@ async fn api_probes(State(state): State<AppState>) -> Response {
     match res {
         Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
         _ => (StatusCode::INTERNAL_SERVER_ERROR, "probes query failed").into_response(),
+    }
+}
+
+/// GET /api/v1/maintenance — 当前生效的维护窗口（公开只读，供状态页）
+#[utoipa::path(get, path = "/api/v1/maintenance", responses((status = 200, body = [WindowDto])))]
+async fn api_maintenance(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        let now = glow_server_core::time::now_seconds();
+        let mut stmt = conn.prepare(
+            "SELECT id, scope, starts_at, ends_at, reason, created_by FROM maintenance_windows
+             WHERE starts_at<=?1 AND ends_at>?1 ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([now], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok::<_, ServiceError>(rows.iter().map(WindowDto::from).collect::<Vec<_>>())
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "maintenance query failed").into_response(),
     }
 }
 

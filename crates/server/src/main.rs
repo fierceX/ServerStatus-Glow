@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 mod api;
 mod dto;
+mod metrics;
 mod probes;
+mod tls;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "ServerStatus-Glow server")]
@@ -59,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.file.read_pool_size,
     )?);
     let health = Arc::new(Health::new());
+    let metrics = Arc::new(metrics::Metrics::new());
     // TOML 启动种子：主机元数据落库（以 DB 为准）
     seed_hosts(&store, &cfg).await?;
 
@@ -79,6 +82,7 @@ async fn main() -> anyhow::Result<()> {
     let agg_store = store.clone();
     let agg_queue = queue.clone();
     let agg_health = health.clone();
+    let agg_metrics = metrics.clone();
     let tick_secs = cfg.file.aggregation.tick_secs.max(5);
     let agg_cfg = cfg.file.aggregation.clone();
     tokio::spawn(async move {
@@ -110,7 +114,9 @@ async fn main() -> anyhow::Result<()> {
                     Err(e) => tracing::warn!(gran = gran.as_secs(), error = %e, "agg run failed"),
                 }
             }
-            agg_health.mark_agg(glow_server_core::time::now_seconds());
+            let now = glow_server_core::time::now_seconds();
+            agg_health.mark_agg(now);
+            agg_metrics.mark_agg(now);
         }
     });
 
@@ -155,6 +161,35 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // SQLite 备份（设计 §3.8）：每 24h VACUUM INTO，保留 backup_keep 份
+    if cfg.file.backup_enabled {
+        let backup_queue = queue.clone();
+        let db_path = cfg.file.db_path.clone();
+        let keep = cfg.file.backup_keep as usize;
+        tokio::spawn(async move {
+            let mut day = tokio::time::interval(std::time::Duration::from_secs(86_400));
+            loop {
+                day.tick().await;
+                let ts = glow_server_core::time::now_seconds();
+                let target = format!("{db_path}.bak-{ts}");
+                let t = target.clone();
+                let res = backup_queue
+                    .submit_low_ack(move |conn| {
+                        conn.execute("VACUUM INTO ?1", [t])?;
+                        Ok(Ack::Ok)
+                    })
+                    .await;
+                match res {
+                    Ok(_) => {
+                        tracing::info!(path = %target, "sqlite backup written");
+                        prune_backups(&db_path, keep);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "sqlite backup failed"),
+                }
+            }
+        });
+    }
+
     // M3：告警引擎 + outbox（通知渠道本期未启用：registry 为空）
     if cfg.file.alerts.enabled {
         let alerts_cfg = cfg.file.alerts.clone();
@@ -170,15 +205,20 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(glow_server_core::time::now_seconds),
         );
         let tick_secs = alerts_cfg.tick_secs.max(1);
+        let engine_metrics = metrics.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(tick_secs));
             loop {
                 tick.tick().await;
                 match engine.tick().await {
-                    Ok(r) if r.actions > 0 => {
-                        tracing::debug!(actions = r.actions, hosts = r.hosts, "alert tick")
+                    Ok(r) => {
+                        if r.actions > 0 {
+                            engine_metrics
+                                .alert_actions
+                                .fetch_add(r.actions as u64, Ordering::Relaxed);
+                            tracing::debug!(actions = r.actions, hosts = r.hosts, "alert tick");
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "alert tick failed"),
                 }
             }
@@ -192,17 +232,29 @@ async fn main() -> anyhow::Result<()> {
             alerts_cfg.outbox_max_attempts,
         );
         let batch = alerts_cfg.outbox_batch;
+        let outbox_metrics = metrics.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 tick.tick().await;
                 match outbox.tick(batch).await {
-                    Ok(r) if r.delivered + r.failed + r.retried > 0 => tracing::debug!(
-                        delivered = r.delivered,
-                        retried = r.retried,
-                        failed = r.failed,
-                        "outbox tick"
-                    ),
+                    Ok(r) if r.delivered + r.failed + r.retried > 0 => {
+                        outbox_metrics
+                            .outbox_ok
+                            .fetch_add(r.delivered as u64, Ordering::Relaxed);
+                        outbox_metrics
+                            .outbox_failed
+                            .fetch_add(r.failed as u64, Ordering::Relaxed);
+                        outbox_metrics
+                            .outbox_retried
+                            .fetch_add(r.retried as u64, Ordering::Relaxed);
+                        tracing::debug!(
+                            delivered = r.delivered,
+                            retried = r.retried,
+                            failed = r.failed,
+                            "outbox tick"
+                        );
+                    }
                     Ok(_) => {}
                     Err(e) => tracing::warn!(error = %e, "outbox tick failed"),
                 }
@@ -212,12 +264,16 @@ async fn main() -> anyhow::Result<()> {
 
     // M4：外部探测 runner（每 5s 检查到期探测）
     let probe_runner = probes::ProbeRunner::new(store.clone(), queue.clone());
+    let probe_metrics = metrics.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
         loop {
             tick.tick().await;
             match probe_runner.tick().await {
-                Ok(n) if n > 0 => tracing::debug!(probes = n, "probe tick"),
+                Ok(n) if n > 0 => {
+                    probe_metrics.probes_run.fetch_add(n as u64, Ordering::Relaxed);
+                    tracing::debug!(probes = n, "probe tick");
+                }
                 Ok(_) => {}
                 Err(e) => tracing::warn!(error = %e, "probe tick failed"),
             }
@@ -236,6 +292,8 @@ async fn main() -> anyhow::Result<()> {
         admin_pass: cfg.file.admin_pass.clone(),
         internal_token: cfg.file.internal_token.clone(),
         static_spa: cfg.file.static_spa,
+        metrics: metrics.clone(),
+        db_path: Some(std::path::PathBuf::from(&cfg.file.db_path)),
         register_rate: api::RateLimiter::new(5, 60),
     });
 
@@ -243,13 +301,33 @@ async fn main() -> anyhow::Result<()> {
 
     let addr_str = cfg.file.http_addr.clone();
     let listener = tokio::net::TcpListener::bind(&addr_str).await?;
-    tracing::info!(addr = %addr_str, "glow-server listening");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    if cfg.file.http_tls == "off" {
+        tracing::info!(addr = %addr_str, tls = "off", "glow-server listening");
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    } else {
+        let client_ca = if cfg.file.http_tls == "mtls" {
+            Some(cfg.file.tls_client_ca.clone())
+        } else {
+            None
+        };
+        tracing::info!(addr = %addr_str, tls = %cfg.file.http_tls, "glow-server listening");
+        tls::serve_tls(
+            listener,
+            app,
+            tls::TlsFiles {
+                cert: cfg.file.tls_cert.clone(),
+                key: cfg.file.tls_key.clone(),
+                client_ca,
+            },
+            shutdown_signal(),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -302,4 +380,38 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     tracing::info!("shutdown signal received");
+}
+
+/// 只保留最近 `keep` 份 `<db>.bak-<ts>` 备份。
+fn prune_backups(db_path: &str, keep: usize) {
+    let Some(dir) = std::path::Path::new(db_path).parent() else {
+        return;
+    };
+    let prefix = format!(
+        "{}.",
+        std::path::Path::new(db_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("stats.db")
+    );
+    let mut backups: Vec<(i64, std::path::PathBuf)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let ts = name.strip_prefix(&prefix)?.strip_prefix("bak-")?.parse::<i64>().ok()?;
+                    Some((ts, e.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    backups.sort_by_key(|(ts, _)| *ts);
+    while backups.len() > keep {
+        if let Some((_, path)) = backups.first().cloned() {
+            let _ = std::fs::remove_file(path);
+            backups.remove(0);
+        } else {
+            break;
+        }
+    }
 }

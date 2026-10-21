@@ -39,6 +39,14 @@ pub struct ConfigFile {
     pub retention_agg_days: u64,
     pub aggregation: AggregationConfig,
     pub alerts: AlertsConfig,
+    /// `off` | `tls` | `mtls`（设计 §17.3）
+    pub http_tls: String,
+    pub tls_cert: String,
+    pub tls_key: String,
+    pub tls_client_ca: String,
+    /// SQLite 备份（VACUUM INTO），保留份数
+    pub backup_enabled: bool,
+    pub backup_keep: u32,
     pub static_spa: bool,
 }
 
@@ -117,6 +125,12 @@ impl Default for ConfigFile {
             retention_agg_days: 365,
             aggregation: AggregationConfig::default(),
             alerts: AlertsConfig::default(),
+            http_tls: "off".into(),
+            tls_cert: "certs/server.pem".into(),
+            tls_key: "certs/server.key".into(),
+            tls_client_ca: "certs/ca.pem".into(),
+            backup_enabled: true,
+            backup_keep: 7,
             static_spa: true,
         }
     }
@@ -243,6 +257,14 @@ impl TypedConfig {
             "alerts: enabled={} tick={}s\n",
             self.file.alerts.enabled, self.file.alerts.tick_secs
         ));
+        r.push_str(&format!(
+            "tls: {} cert={} key={}\n",
+            self.file.http_tls, self.file.tls_cert, self.file.tls_key
+        ));
+        r.push_str(&format!(
+            "backup: enabled={} keep={}\n",
+            self.file.backup_enabled, self.file.backup_keep
+        ));
         r.push_str("VALID\n");
         r
     }
@@ -295,6 +317,20 @@ fn validate(cfg: &ConfigFile, dev_insecure: bool) -> Result<()> {
     }
     if cfg.alerts.outbox_max_attempts < 1 {
         errs.push("alerts.outbox_max_attempts must be >= 1".into());
+    }
+    if !matches!(cfg.http_tls.as_str(), "off" | "tls" | "mtls") {
+        errs.push("http_tls must be off|tls|mtls".into());
+    }
+    if cfg.http_tls != "off" {
+        if cfg.tls_cert.trim().is_empty() || cfg.tls_key.trim().is_empty() {
+            errs.push("http_tls requires tls_cert/tls_key".into());
+        }
+        if cfg.http_tls == "mtls" && cfg.tls_client_ca.trim().is_empty() {
+            errs.push("http_tls=mtls requires tls_client_ca".into());
+        }
+    }
+    if cfg.backup_keep == 0 || cfg.backup_keep > 365 {
+        errs.push("backup_keep must be in 1..=365".into());
     }
 
     // 重复主机名（种子）fail-fast

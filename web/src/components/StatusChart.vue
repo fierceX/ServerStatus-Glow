@@ -11,8 +11,9 @@ import { use } from 'echarts/core'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { LineSeriesOption } from 'echarts/charts'
 import { LineChart } from 'echarts/charts'
-import type { GridComponentOption, TooltipComponentOption } from 'echarts/components'
+import type { DataZoomComponentOption, GridComponentOption, TooltipComponentOption } from 'echarts/components'
 import {
+  DataZoomComponent,
   GridComponent,
   LegendComponent,
   TooltipComponent,
@@ -34,10 +35,12 @@ use([
   GridComponent,
   TooltipComponent,
   LegendComponent,
+  DataZoomComponent,
 ])
 
 type EChartsOption = ComposeOption<
   | TooltipComponentOption
+  | DataZoomComponentOption
   | GridComponentOption
   | LineSeriesOption
 >
@@ -84,7 +87,7 @@ const option: EChartsOption = {
     left: 65, // 增加左侧边距，给刻度值留出足够空间
     right: 20,
     top: 25, // 增加顶部边距，为图例留出空间
-    bottom: 20,
+    bottom: 40,
   },
   tooltip: {
     trigger: 'axis',
@@ -110,6 +113,10 @@ const option: EChartsOption = {
     top: 0,
     right: 20,
   },
+  dataZoom: [
+    { type: 'inside', filterMode: 'none' },
+    { type: 'slider', height: 14, bottom: 0, filterMode: 'none' },
+  ],
   xAxis: {
     type: 'time',
     splitLine: {

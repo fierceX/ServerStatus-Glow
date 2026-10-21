@@ -66,7 +66,12 @@ NodeDown/NodeUp Incident、outbox 幂等/指数退避/notification_log（**渠�
 M4 管理与探测（后端）✅
 （hosts CRUD（DB 事实源，TOML 仅种子）、rules/silences/maintenance CRUD、users+argon2/角色/API key、
 audit_log、外部探测 tcp/http(s)/dns/ssl（TLS 握手）runner + `/api/v1/probes` 最新结果）
-M5 高级前端/导出报表/metrics/TLS ◻ M6 glow-ai ◻
+M5 可观测性与前端（核心）✅
+（`/healthz`（DB+聚合心跳）、`/metrics`（Prometheus 文本）、export `kind=history|disks|net_quality|custom`、
+SQLite 每日 `VACUUM INTO` 备份（保留 N 份）、TLS `http_tls=off|tls|mtls`（tokio-rustls + hyper-util）、
+前端：hash 路由（仪表盘/告警/状态页/管理）、搜索/分组过滤、告警面板+事故时间线、主机详情抽屉、
+管理页（规则/主机/用户/静默/维护/探测/审计）、暗色模式、`StatusChart` dataZoom）
+M5-P2（i18n/PWA/报表）与 M6 glow-ai ◻
 
 ## 许可
 

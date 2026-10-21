@@ -1,6 +1,7 @@
 <template>
   <div
-    class="rounded-xl px-4 py-3 relative bg-gray-100"
+    class="rounded-xl px-4 py-3 relative bg-gray-100 dark:bg-gray-800 cursor-pointer"
+    @click="$emit('select')"
   >
     <div class="absolute right-4 top-4 group flex flex-col items-end">
       <StatusIndicator
@@ -182,6 +183,8 @@ const props = defineProps<{
   showCpuChart: boolean
   history?: HistoryWindow | null
 }>()
+
+defineEmits<{ select: [] }>()
 
 const StatusChart = defineAsyncComponent(() => import('@/components/StatusChart.vue'))
 

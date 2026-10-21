@@ -162,7 +162,12 @@ done
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/v1/admin/probes/e2e-tcp" -H "Authorization: Bearer $T")
 [ "$CODE" = "204" ] && ok "delete probe" || bad "delete probe (got $CODE)"
 
-# 15) SPA
+# 15) M5：metrics + export 扩展
+curl -fsS "$BASE/metrics" | grep -q 'glow_ingest_total' && ok "metrics exposed" || bad "metrics exposed"
+curl -fsS "$BASE/api/v1/export?kind=disks&host=$HOST&start=$(( $(date +%s) - 120 ))&end=$(( $(date +%s) + 5 ))" \
+  | grep -q '^host,ts,mount' && ok "export kind=disks" || bad "export kind=disks"
+
+# 16) SPA
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")
 [ "$CODE" = "200" ] && ok "spa root 200" || bad "spa root (got $CODE)"
 

@@ -1099,6 +1099,8 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 | M3 告警引擎 / Incident / outbox | ✅（通知渠道除外） | 规则 CRUD+dry-run；`pending/firing/recovered` 状态机（重启恢复）；冷却/flapping/silence/maintenance；NodeDown/NodeUp Incident；outbox 幂等/指数退避/notification_log；`d2` 决定本期不接渠道适配器；`glow-server-core/tests/alert_engine.rs`、`scripts/e2e.sh` |
 | Schema 迁移 | v1→v2→v3 | v2 注册码落库；**v3 修复 `alert_transitions` 的 `WITHOUT ROWID + INTEGER PRIMARY KEY` 不自增缺陷**（M3 实测发现） |
 | M4 管理 CRUD / 探测 / 审计 | ✅（后端） | hosts/rules/silences/maintenance/users/API key CRUD；argon2 登录 + 角色（viewer 只读）；`audit_log` 记录全部 admin 写；探测 runner（tcp/http/dns/ssl 握手，证书到期解析待补） |
-| 前端管理页 / 高级前端 | 进行中（M5） | |
+| M5 metrics/导出/备份/TLS | ✅ | `/metrics` 文本；export 4 种 kind；VACUUM INTO 每日备份；TLS off/tls/mtls（本地自签证书验证通过） |
+| 前端管理页 / 高级前端 | ✅（P2 除外） | hash 路由 仪表盘/告警/状态页/管理；搜索+分组过滤；告警面板/事故时间线；主机详情抽屉；管理 CRUD；暗色模式；dataZoom；i18n/PWA 后置 |
+| M6 glow-ai | 本期不做 | 需单独确认 |
 | M5 metrics / 导出 / TLS / 前端能力 | 待开始 | |
 | M6 glow-ai | 本期不做 | 设计 §9；需单独确认 |

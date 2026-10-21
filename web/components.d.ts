@@ -7,6 +7,8 @@ export {}
 
 declare module 'vue' {
   export interface GlobalComponents {
+    AdminPanel: typeof import('./src/components/AdminPanel.vue')['default']
+    AlertsPanel: typeof import('./src/components/AlertsPanel.vue')['default']
     Bandage: typeof import('./src/components/Bandage.vue')['default']
     ErrorBoundary: typeof import('./src/components/ErrorBoundary.vue')['default']
     IconCPU: typeof import('./src/components/icon/IconCPU.vue')['default']
@@ -22,6 +24,7 @@ declare module 'vue' {
     SettingItem: typeof import('./src/components/SettingItem.vue')['default']
     StatusChart: typeof import('./src/components/StatusChart.vue')['default']
     StatusIndicator: typeof import('./src/components/StatusIndicator.vue')['default']
+    StatusPage: typeof import('./src/components/StatusPage.vue')['default']
     Switch: typeof import('./src/components/Switch.vue')['default']
   }
 }

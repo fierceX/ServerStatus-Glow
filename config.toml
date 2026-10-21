@@ -39,6 +39,16 @@ alerts.flapping_threshold = 6
 alerts.outbox_batch = 20
 alerts.outbox_max_attempts = 5
 
+# TLS：off | tls | mtls（证书文件见 scripts/gen_certs.sh）
+http_tls = "off"
+tls_cert = "certs/server.pem"
+tls_key = "certs/server.key"
+tls_client_ca = "certs/ca.pem"
+
+# SQLite 备份（VACUUM INTO，保留份数）
+backup_enabled = true
+backup_keep = 7
+
 [aggregation]
 enabled = true
 tick_secs = 60
