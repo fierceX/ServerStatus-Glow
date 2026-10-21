@@ -1098,6 +1098,7 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 | 契约 | ✅ | `glow-server --openapi` → `openapi.json` → `web/src/api/generated.d.ts`；CI diff 门禁 |
 | M3 告警引擎 / Incident / outbox | ✅（通知渠道除外） | 规则 CRUD+dry-run；`pending/firing/recovered` 状态机（重启恢复）；冷却/flapping/silence/maintenance；NodeDown/NodeUp Incident；outbox 幂等/指数退避/notification_log；`d2` 决定本期不接渠道适配器；`glow-server-core/tests/alert_engine.rs`、`scripts/e2e.sh` |
 | Schema 迁移 | v1→v2→v3 | v2 注册码落库；**v3 修复 `alert_transitions` 的 `WITHOUT ROWID + INTEGER PRIMARY KEY` 不自增缺陷**（M3 实测发现） |
-| M4 管理 CRUD / 探测 / 审计 | 待开始 | |
+| M4 管理 CRUD / 探测 / 审计 | ✅（后端） | hosts/rules/silences/maintenance/users/API key CRUD；argon2 登录 + 角色（viewer 只读）；`audit_log` 记录全部 admin 写；探测 runner（tcp/http/dns/ssl 握手，证书到期解析待补） |
+| 前端管理页 / 高级前端 | 进行中（M5） | |
 | M5 metrics / 导出 / TLS / 前端能力 | 待开始 | |
 | M6 glow-ai | 本期不做 | 设计 §9；需单独确认 |

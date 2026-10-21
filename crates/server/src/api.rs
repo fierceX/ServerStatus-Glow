@@ -129,7 +129,19 @@ pub struct Health {
         admin_silence_delete,
         admin_maintenance_list,
         admin_maintenance_create,
-        admin_maintenance_delete
+        admin_maintenance_delete,
+        admin_host_create,
+        admin_host_update,
+        admin_host_delete,
+        admin_users_list,
+        admin_users_create,
+        admin_users_delete,
+        admin_users_api_key,
+        admin_audit_list,
+        api_probes,
+        admin_probes_list,
+        admin_probes_upsert,
+        admin_probes_delete
     ),
     components(schemas(
         RegisterReq,
@@ -154,7 +166,17 @@ pub struct Health {
         DryRunDto,
         DryRunHostDto,
         WindowDto,
-        WindowReq
+        WindowReq,
+        HostCreateReq,
+        HostUpdateReq,
+        UserCreateReq,
+        UserDto,
+        ApiKeyDto,
+        AuditDto,
+        ProbeReq,
+        ProbeDto,
+        ProbeLatestDto,
+        ProbeResultDto
     ))
 )]
 pub struct ApiDoc;
@@ -174,6 +196,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/alerts", get(api_alerts))
         .route("/api/v1/incidents", get(api_incidents))
         .route("/api/v1/uptime", get(api_uptime))
+        .route("/api/v1/probes", get(api_probes))
         .route("/api/v1/export", get(api_export))
         .route("/api/v1/register", post(register))
         .route("/api/v1/admin/auth", post(admin_auth));
@@ -196,6 +219,17 @@ pub fn router(state: AppState) -> Router {
             get(admin_maintenance_list).post(admin_maintenance_create),
         )
         .route("/api/v1/admin/maintenance/{id}", delete(admin_maintenance_delete))
+        .route("/api/v1/admin/hosts", post(admin_host_create))
+        .route(
+            "/api/v1/admin/hosts/{id}",
+            patch(admin_host_update).delete(admin_host_delete),
+        )
+        .route("/api/v1/admin/users", get(admin_users_list).post(admin_users_create))
+        .route("/api/v1/admin/users/{id}", delete(admin_users_delete))
+        .route("/api/v1/admin/users/{id}/api-key", post(admin_users_api_key))
+        .route("/api/v1/admin/audit", get(admin_audit_list))
+        .route("/api/v1/admin/probes", get(admin_probes_list).post(admin_probes_upsert))
+        .route("/api/v1/admin/probes/{id}", delete(admin_probes_delete))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), admin_guard));
 
     let internal = Router::new()
@@ -267,24 +301,64 @@ pub struct UptimeParams {
     pub range: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct Claims {
+    pub sub: String,
+    #[serde(default = "default_role")]
+    pub role: String,
+    pub exp: u64,
+}
+
+fn default_role() -> String {
+    "admin".into()
+}
+
+/// 已鉴权主体（JWT 或 API key），由 `admin_guard` 注入请求扩展。
+#[derive(Debug, Clone)]
+pub struct AdminActor {
+    pub name: String,
+    pub role: String,
+}
+
+impl AdminActor {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+}
+
 // ---------- 鉴权中间件 ----------
 
 async fn admin_guard(
     State(state): State<AppState>,
     headers: HeaderMap,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let token = headers
+    let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "));
-    let Some(token) = token else {
-        return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
+    let actor = if let Some(token) = bearer {
+        match verify_jwt(&state.jwt_secret, token) {
+            Some(actor) => actor,
+            None => return (StatusCode::UNAUTHORIZED, "invalid token").into_response(),
+        }
+    } else if let Some(key) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let key = key.to_string();
+        let store = state.store.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let conn = store.read()?;
+            glow_server_core::admin::find_by_api_key(&conn, &key)
+        })
+        .await;
+        match found {
+            Ok(Ok(Some((name, role)))) => AdminActor { name, role },
+            _ => return (StatusCode::UNAUTHORIZED, "invalid api key").into_response(),
+        }
+    } else {
+        return (StatusCode::UNAUTHORIZED, "missing bearer token or x-api-key").into_response();
     };
-    if !verify_jwt(&state.jwt_secret, token) {
-        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
-    }
+    req.extensions_mut().insert(actor);
     next.run(req).await
 }
 
@@ -307,19 +381,24 @@ async fn internal_guard(
     next.run(req).await
 }
 
-fn verify_jwt(secret: &[u8], token: &str) -> bool {
+fn verify_jwt(secret: &[u8], token: &str) -> Option<AdminActor> {
     use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
-    decode::<serde_json::Value>(
+    decode::<Claims>(
         token,
         &DecodingKey::from_secret(secret),
         &Validation::new(Algorithm::HS256),
     )
-    .is_ok()
+    .ok()
+    .map(|data| AdminActor {
+        name: data.claims.sub,
+        role: data.claims.role,
+    })
 }
 
 pub fn issue_jwt(
     secret: &[u8],
     sub: &str,
+    role: &str,
     ttl_secs: u64,
 ) -> std::result::Result<(String, u64), jsonwebtoken::errors::Error> {
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
@@ -328,7 +407,11 @@ pub fn issue_jwt(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let exp = now + ttl_secs;
-    let claims = serde_json::json!({ "sub": sub, "exp": exp });
+    let claims = Claims {
+        sub: sub.to_string(),
+        role: role.to_string(),
+        exp,
+    };
     let token = encode(
         &Header::new(Algorithm::HS256),
         &claims,
@@ -411,13 +494,31 @@ async fn register(
     }
 }
 
-/// POST /api/v1/admin/auth — JWT
+/// POST /api/v1/admin/auth — JWT（DB 用户优先（argon2），回退配置管理员）
 #[utoipa::path(post, path = "/api/v1/admin/auth", request_body = AdminAuthReq, responses((status = 200, body = AdminAuthResp)))]
 async fn admin_auth(State(state): State<AppState>, Json(req): Json<AdminAuthReq>) -> Response {
-    if req.username != state.admin_user || req.password != state.admin_pass {
+    // DB 用户
+    let store = state.store.clone();
+    let username = req.username.clone();
+    let db_user = tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        glow_server_core::admin::find_user(&conn, &username)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .flatten();
+    let role = if let Some(u) = db_user {
+        if !glow_server_core::admin::verify_password(&req.password, &u.password_hash) {
+            return (StatusCode::UNAUTHORIZED, "bad credentials").into_response();
+        }
+        u.role
+    } else if req.username == state.admin_user && req.password == state.admin_pass {
+        "admin".to_string()
+    } else {
         return (StatusCode::UNAUTHORIZED, "bad credentials").into_response();
-    }
-    match issue_jwt(&state.jwt_secret, &req.username, 7 * 86400) {
+    };
+    match issue_jwt(&state.jwt_secret, &req.username, &role, 7 * 86400) {
         Ok((token, exp)) => (StatusCode::OK, Json(AdminAuthResp { token, exp })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -736,11 +837,24 @@ async fn admin_rules_list(State(state): State<AppState>) -> Response {
 
 /// POST /api/v1/admin/rules
 #[utoipa::path(post, path = "/api/v1/admin/rules", request_body = RuleReq, responses((status = 200, body = RuleDto)))]
-async fn admin_rules_create(State(state): State<AppState>, Json(req): Json<RuleReq>) -> Response {
+async fn admin_rules_create(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    Json(req): Json<RuleReq>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
     let input = req.into_input();
     let now = glow_server_core::time::now_seconds();
     let input2 = input.clone();
-    match run_write(&state, move |conn| alert_store::insert_rule(conn, &input2, now)).await {
+    let target = input.name.clone();
+    let detail = serde_json::json!({"metric": input.metric, "op": input.op, "threshold": input.threshold});
+    match run_write_audited(&state, &actor, "rule.create", &target, detail, move |conn| {
+        alert_store::insert_rule(conn, &input2, now)
+    })
+    .await
+    {
         Ok(id) => (StatusCode::OK, Json(rule_dto(id, &input, now))).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
@@ -750,13 +864,22 @@ async fn admin_rules_create(State(state): State<AppState>, Json(req): Json<RuleR
 #[utoipa::path(patch, path = "/api/v1/admin/rules/{id}", request_body = RuleReq, responses((status = 200, body = RuleDto)))]
 async fn admin_rules_update(
     State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
     AxumPath(id): AxumPath<i64>,
     Json(req): Json<RuleReq>,
 ) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
     let input = req.into_input();
     let now = glow_server_core::time::now_seconds();
     let input2 = input.clone();
-    match run_write(&state, move |conn| alert_store::update_rule(conn, id, &input2, now)).await {
+    let detail = serde_json::json!({"metric": input.metric, "threshold": input.threshold});
+    match run_write_audited(&state, &actor, "rule.update", &id.to_string(), detail, move |conn| {
+        alert_store::update_rule(conn, id, &input2, now)
+    })
+    .await
+    {
         Ok(true) => (StatusCode::OK, Json(rule_dto(id, &input, now))).into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "rule not found").into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -765,8 +888,24 @@ async fn admin_rules_update(
 
 /// DELETE /api/v1/admin/rules/{id}
 #[utoipa::path(delete, path = "/api/v1/admin/rules/{id}", responses((status = 204)))]
-async fn admin_rules_delete(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
-    match run_write(&state, move |conn| alert_store::delete_rule(conn, id)).await {
+async fn admin_rules_delete(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    match run_write_audited(
+        &state,
+        &actor,
+        "rule.delete",
+        &id.to_string(),
+        serde_json::json!({}),
+        move |conn| alert_store::delete_rule(conn, id),
+    )
+    .await
+    {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "rule not found").into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -841,7 +980,10 @@ async fn list_windows(state: &AppState, table: &'static str) -> std::result::Res
     .map_err(|e| ServiceError::internal(format!("windows read panic: {e}")))?
 }
 
-async fn create_window(state: AppState, table: &'static str, req: WindowReq) -> Response {
+async fn create_window(state: AppState, actor: AdminActor, table: &'static str, req: WindowReq) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
     let WindowReq {
         scope,
         starts_at,
@@ -857,9 +999,15 @@ async fn create_window(state: AppState, table: &'static str, req: WindowReq) -> 
         reason: reason.clone(),
         created_by: created_by.clone(),
     };
-    match run_write(&state, move |conn| {
-        alert_store::insert_window(conn, table, &scope, starts_at, ends_at, &reason, &created_by)
-    })
+    let target = format!("{table}:{scope}");
+    match run_write_audited(
+        &state,
+        &actor,
+        "window.create",
+        &target,
+        serde_json::json!({"table": table, "starts_at": starts_at, "ends_at": ends_at}),
+        move |conn| alert_store::insert_window(conn, table, &scope, starts_at, ends_at, &reason, &created_by),
+    )
     .await
     {
         Ok(id) => (StatusCode::OK, Json(WindowDto { id, ..dto })).into_response(),
@@ -867,8 +1015,20 @@ async fn create_window(state: AppState, table: &'static str, req: WindowReq) -> 
     }
 }
 
-async fn delete_window(state: AppState, table: &'static str, id: i64) -> Response {
-    match run_write(&state, move |conn| alert_store::delete_window(conn, table, id)).await {
+async fn delete_window(state: AppState, actor: AdminActor, table: &'static str, id: i64) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    match run_write_audited(
+        &state,
+        &actor,
+        "window.delete",
+        &format!("{table}:{id}"),
+        serde_json::json!({}),
+        move |conn| alert_store::delete_window(conn, table, id),
+    )
+    .await
+    {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, "not found").into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
@@ -886,14 +1046,22 @@ async fn admin_silences_list(State(state): State<AppState>) -> Response {
 
 /// POST /api/v1/admin/silences
 #[utoipa::path(post, path = "/api/v1/admin/silences", request_body = WindowReq, responses((status = 200, body = WindowDto)))]
-async fn admin_silences_create(State(state): State<AppState>, Json(req): Json<WindowReq>) -> Response {
-    create_window(state, "silences", req).await
+async fn admin_silences_create(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    Json(req): Json<WindowReq>,
+) -> Response {
+    create_window(state, actor, "silences", req).await
 }
 
 /// DELETE /api/v1/admin/silences/{id}
 #[utoipa::path(delete, path = "/api/v1/admin/silences/{id}", responses((status = 204)))]
-async fn admin_silence_delete(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
-    delete_window(state, "silences", id).await
+async fn admin_silence_delete(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    delete_window(state, actor, "silences", id).await
 }
 
 /// GET /api/v1/admin/maintenance
@@ -907,12 +1075,453 @@ async fn admin_maintenance_list(State(state): State<AppState>) -> Response {
 
 /// POST /api/v1/admin/maintenance
 #[utoipa::path(post, path = "/api/v1/admin/maintenance", request_body = WindowReq, responses((status = 200, body = WindowDto)))]
-async fn admin_maintenance_create(State(state): State<AppState>, Json(req): Json<WindowReq>) -> Response {
-    create_window(state, "maintenance_windows", req).await
+async fn admin_maintenance_create(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    Json(req): Json<WindowReq>,
+) -> Response {
+    create_window(state, actor, "maintenance_windows", req).await
 }
 
 /// DELETE /api/v1/admin/maintenance/{id}
 #[utoipa::path(delete, path = "/api/v1/admin/maintenance/{id}", responses((status = 204)))]
-async fn admin_maintenance_delete(State(state): State<AppState>, AxumPath(id): AxumPath<i64>) -> Response {
-    delete_window(state, "maintenance_windows", id).await
+async fn admin_maintenance_delete(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    delete_window(state, actor, "maintenance_windows", id).await
+}
+
+// ---------- M4：主机元数据 / 用户 / API key / 审计 / 探测 CRUD ----------
+
+async fn run_write_audited<T, F>(
+    state: &AppState,
+    actor: &AdminActor,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+    f: F,
+) -> std::result::Result<T, ServiceError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut rusqlite::Connection) -> std::result::Result<T, ServiceError> + Send + 'static,
+{
+    let actor = actor.name.clone();
+    let action = action.to_string();
+    let target = target.to_string();
+    run_write(state, move |conn| {
+        let v = f(conn)?;
+        glow_server_core::admin::audit(conn, &actor, &action, &target, &detail)?;
+        Ok(v)
+    })
+    .await
+}
+
+fn forbidden(actor: &AdminActor) -> Option<Response> {
+    if actor.is_admin() {
+        None
+    } else {
+        Some((StatusCode::FORBIDDEN, "admin role required").into_response())
+    }
+}
+
+/// POST /api/v1/admin/hosts
+#[utoipa::path(post, path = "/api/v1/admin/hosts", request_body = HostCreateReq, responses((status = 200, body = HostMetaDto)))]
+async fn admin_host_create(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    Json(req): Json<HostCreateReq>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    let now = glow_server_core::time::now_seconds();
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return (StatusCode::BAD_REQUEST, "name required").into_response();
+    }
+    let alias = req.alias;
+    let group_id = req.group_id;
+    let meta = req.meta_json.unwrap_or_else(|| serde_json::json!({}));
+    let (resp_alias, resp_group, resp_meta) = (alias.clone(), group_id.clone(), meta.clone());
+    let detail = serde_json::json!({"name": name, "alias": alias, "group_id": group_id});
+    let q_name = name.clone();
+    let res = run_write_audited(&state, &actor, "host.create", &name, detail, move |conn| {
+        conn.execute(
+            "INSERT INTO hosts(name, alias, group_id, meta_json, created_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?5)",
+            rusqlite::params![q_name, alias, group_id, meta.to_string(), now],
+        )
+        .map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(err, _) if err.code == rusqlite::ErrorCode::ConstraintViolation => {
+                ServiceError::invalid(format!("host {q_name} already exists"))
+            }
+            other => ServiceError::Db(other),
+        })?;
+        Ok(conn.last_insert_rowid())
+    })
+    .await;
+    match res {
+        Ok(id) => (
+            StatusCode::OK,
+            Json(HostMetaDto {
+                id,
+                name,
+                alias: resp_alias,
+                group_id: resp_group,
+                meta_json: resp_meta,
+                created_at: now,
+                updated_at: now,
+            }),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// PATCH /api/v1/admin/hosts/{id}
+#[utoipa::path(patch, path = "/api/v1/admin/hosts/{id}", request_body = HostUpdateReq, responses((status = 200)))]
+async fn admin_host_update(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    AxumPath(id): AxumPath<i64>,
+    Json(req): Json<HostUpdateReq>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    let now = glow_server_core::time::now_seconds();
+    let detail = serde_json::json!({"alias": req.alias, "group_id": req.group_id, "meta": req.meta_json});
+    let meta = req.meta_json.map(|v| v.to_string());
+    let res = run_write_audited(&state, &actor, "host.update", &id.to_string(), detail, move |conn| {
+        let n = conn.execute(
+            "UPDATE hosts SET alias=COALESCE(?2,alias), group_id=COALESCE(?3,group_id),
+                meta_json=COALESCE(?4,meta_json), updated_at=?5 WHERE id=?1",
+            rusqlite::params![id, req.alias, req.group_id, meta, now],
+        )?;
+        Ok(n > 0)
+    })
+    .await;
+    match res {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "host not found").into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// DELETE /api/v1/admin/hosts/{id}
+#[utoipa::path(delete, path = "/api/v1/admin/hosts/{id}", responses((status = 204)))]
+async fn admin_host_delete(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    let res = run_write_audited(
+        &state,
+        &actor,
+        "host.delete",
+        &id.to_string(),
+        serde_json::json!({}),
+        move |conn| Ok(conn.execute("DELETE FROM hosts WHERE id=?1", [id])? > 0),
+    )
+    .await;
+    match res {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "host not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/admin/users
+#[utoipa::path(get, path = "/api/v1/admin/users", responses((status = 200, body = [UserDto])))]
+async fn admin_users_list(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        glow_server_core::admin::list_users(&conn)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v.iter().map(UserDto::from).collect::<Vec<_>>())).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "users query failed").into_response(),
+    }
+}
+
+/// POST /api/v1/admin/users
+#[utoipa::path(post, path = "/api/v1/admin/users", request_body = UserCreateReq, responses((status = 200, body = UserDto)))]
+async fn admin_users_create(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    Json(req): Json<UserCreateReq>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    let username = req.username.clone();
+    let role = req.role.clone();
+    let scope = req.group_scope.clone();
+    let detail = serde_json::json!({"role": role, "group_scope": scope});
+    let res = run_write_audited(&state, &actor, "user.create", &username, detail, move |conn| {
+        glow_server_core::admin::create_user(conn, &req.username, &req.password, &req.role, &req.group_scope)
+    })
+    .await;
+    match res {
+        Ok(id) => (
+            StatusCode::OK,
+            Json(UserDto {
+                id,
+                username,
+                role,
+                group_scope: scope,
+                created_at: glow_server_core::time::now_seconds(),
+            }),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// DELETE /api/v1/admin/users/{id}
+#[utoipa::path(delete, path = "/api/v1/admin/users/{id}", responses((status = 204)))]
+async fn admin_users_delete(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    let res = run_write_audited(
+        &state,
+        &actor,
+        "user.delete",
+        &id.to_string(),
+        serde_json::json!({}),
+        move |conn| glow_server_core::admin::delete_user(conn, id),
+    )
+    .await;
+    match res {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "user not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// POST /api/v1/admin/users/{id}/api-key
+#[utoipa::path(post, path = "/api/v1/admin/users/{id}/api-key", responses((status = 200, body = ApiKeyDto)))]
+async fn admin_users_api_key(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    let res = run_write_audited(
+        &state,
+        &actor,
+        "user.api_key",
+        &id.to_string(),
+        serde_json::json!({}),
+        move |conn| glow_server_core::admin::issue_api_key(conn, id),
+    )
+    .await;
+    match res {
+        Ok(Some(key)) => (
+            StatusCode::OK,
+            Json(ApiKeyDto {
+                user_id: id,
+                api_key: key,
+            }),
+        )
+            .into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "user not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// GET /api/v1/admin/audit
+#[utoipa::path(get, path = "/api/v1/admin/audit", responses((status = 200, body = [AuditDto])))]
+async fn admin_audit_list(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        glow_server_core::admin::list_audit(&conn, 200)
+    })
+    .await;
+    match res {
+        Ok(Ok(rows)) => {
+            let out: Vec<AuditDto> = rows
+                .into_iter()
+                .map(|(id, actor, action, target, ts)| AuditDto {
+                    id,
+                    actor,
+                    action,
+                    target,
+                    ts,
+                })
+                .collect();
+            (StatusCode::OK, Json(out)).into_response()
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "audit query failed").into_response(),
+    }
+}
+
+/// GET /api/v1/probes — 每个探测的最新结果
+#[utoipa::path(get, path = "/api/v1/probes", responses((status = 200, body = [ProbeLatestDto])))]
+async fn api_probes(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.kind, p.target, p.enabled, r.ts, r.ok, r.latency_ms, r.status_code, r.detail_json
+             FROM probes p
+             LEFT JOIN probe_results r ON r.probe_id=p.id
+                AND r.ts = (SELECT MAX(ts) FROM probe_results WHERE probe_id=p.id)
+             ORDER BY p.id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let detail: Option<String> = r.get(8)?;
+                Ok(ProbeLatestDto {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    target: r.get(2)?,
+                    enabled: r.get::<_, i64>(3)? != 0,
+                    ts: r.get(4)?,
+                    ok: r.get::<_, Option<i64>>(5)?.map(|v| v != 0),
+                    latency_ms: r.get(6)?,
+                    status_code: r.get(7)?,
+                    detail_json: detail.and_then(|s| serde_json::from_str(&s).ok()),
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok::<_, ServiceError>(rows)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "probes query failed").into_response(),
+    }
+}
+
+/// GET /api/v1/admin/probes
+#[utoipa::path(get, path = "/api/v1/admin/probes", responses((status = 200, body = [ProbeDto])))]
+async fn admin_probes_list(State(state): State<AppState>) -> Response {
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = store.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, target, interval_secs, timeout_ms, enabled, labels, rule_binding, updated_at
+             FROM probes ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(ProbeDto {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    target: r.get(2)?,
+                    interval_secs: r.get(3)?,
+                    timeout_ms: r.get(4)?,
+                    enabled: r.get::<_, i64>(5)? != 0,
+                    labels: r.get(6)?,
+                    rule_binding: r.get(7)?,
+                    updated_at: r.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok::<_, ServiceError>(rows)
+    })
+    .await;
+    match res {
+        Ok(Ok(v)) => (StatusCode::OK, Json(v)).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "probes query failed").into_response(),
+    }
+}
+
+/// POST /api/v1/admin/probes
+#[utoipa::path(post, path = "/api/v1/admin/probes", request_body = ProbeReq, responses((status = 200, body = ProbeDto)))]
+async fn admin_probes_upsert(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    Json(req): Json<ProbeReq>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    if !matches!(req.kind.as_str(), "tcp" | "http" | "https" | "dns" | "ssl") {
+        return (StatusCode::BAD_REQUEST, "kind must be tcp|http|https|dns|ssl").into_response();
+    }
+    let now = glow_server_core::time::now_seconds();
+    let dto = ProbeDto {
+        id: req.id.clone(),
+        kind: req.kind.clone(),
+        target: req.target.clone(),
+        interval_secs: req.interval_secs,
+        timeout_ms: req.timeout_ms,
+        enabled: req.enabled,
+        labels: req.labels.clone(),
+        rule_binding: req.rule_binding.clone(),
+        updated_at: now,
+    };
+    let id = req.id.clone();
+    let detail = serde_json::json!({"kind": req.kind, "target": req.target});
+    let res = run_write_audited(&state, &actor, "probe.upsert", &id, detail, move |conn| {
+        conn.execute(
+            "INSERT INTO probes(id, kind, target, interval_secs, timeout_ms, enabled, labels, rule_binding, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(id) DO UPDATE SET
+                kind=excluded.kind, target=excluded.target, interval_secs=excluded.interval_secs,
+                timeout_ms=excluded.timeout_ms, enabled=excluded.enabled, labels=excluded.labels,
+                rule_binding=excluded.rule_binding, updated_at=excluded.updated_at",
+            rusqlite::params![
+                req.id,
+                req.kind,
+                req.target,
+                req.interval_secs,
+                req.timeout_ms,
+                req.enabled as i64,
+                req.labels,
+                req.rule_binding,
+                now
+            ],
+        )?;
+        Ok(())
+    })
+    .await;
+    match res {
+        Ok(()) => (StatusCode::OK, Json(dto)).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// DELETE /api/v1/admin/probes/{id}
+#[utoipa::path(delete, path = "/api/v1/admin/probes/{id}", responses((status = 204)))]
+async fn admin_probes_delete(
+    State(state): State<AppState>,
+    axum::Extension(actor): axum::Extension<AdminActor>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if let Some(r) = forbidden(&actor) {
+        return r;
+    }
+    let del_id = id.clone();
+    let res = run_write_audited(
+        &state,
+        &actor,
+        "probe.delete",
+        &id,
+        serde_json::json!({}),
+        move |conn| Ok(conn.execute("DELETE FROM probes WHERE id=?1", [del_id])? > 0),
+    )
+    .await;
+    match res {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, "probe not found").into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }

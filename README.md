@@ -63,7 +63,10 @@ M3 告警引擎/Incident/可用性/维护窗口/静默 ✅
 （规则 CRUD + dry-run、`inactive→pending→firing→recovered` 持久化状态机、冷却/flapping/silence/maintenance、
 NodeDown/NodeUp Incident、outbox 幂等/指数退避/notification_log（**渠道适配器本期未接入**）、
 `/api/v1/alerts|incidents` 过滤、uptime 含 MTTR/MTBF 且缺失 bucket 计入不可用）
-M4 管理 CRUD/外部探测/审计 ◻ M5 高级前端/导出报表/metrics/TLS ◻ M6 glow-ai ◻
+M4 管理与探测（后端）✅
+（hosts CRUD（DB 事实源，TOML 仅种子）、rules/silences/maintenance CRUD、users+argon2/角色/API key、
+audit_log、外部探测 tcp/http(s)/dns/ssl（TLS 握手）runner + `/api/v1/probes` 最新结果）
+M5 高级前端/导出报表/metrics/TLS ◻ M6 glow-ai ◻
 
 ## 许可
 

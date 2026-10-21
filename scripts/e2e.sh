@@ -116,7 +116,53 @@ curl -fsS "$BASE/api/v1/uptime?host=$HOST&range=day" | grep -q '"mttr_secs"' \
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/v1/admin/rules/$RID" -H "Authorization: Bearer $T")
 [ "$CODE" = "204" ] && ok "delete alert rule" || bad "delete alert rule (got $CODE)"
 
-# 12) SPA
+# 12) M4：用户/API key/审计
+NUID=$(curl -fsS -X POST "$BASE/api/v1/admin/users" -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+  -d '{"username":"viewer1","password":"pass1234","role":"viewer"}' | sed -E 's/.*"id":([0-9]+).*/\1/')
+[ -n "$NUID" ] && ok "create viewer user (id=$NUID)" || bad "create viewer user"
+
+VT=$(curl -fsS -X POST "$BASE/api/v1/admin/auth" -H 'content-type: application/json' \
+  -d '{"username":"viewer1","password":"pass1234"}' | sed -E 's/.*"token":"([^"]+)".*/\1/')
+[ -n "$VT" ] && curl -fsS "$BASE/api/v1/admin/hosts" -H "Authorization: Bearer $VT" | grep -q '\[' \
+  && ok "viewer jwt login + read" || bad "viewer jwt login + read"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/admin/rules" -H "Authorization: Bearer $VT" \
+  -H 'content-type: application/json' -d '{"name":"nope","metric":"cpu","op":">=","threshold":1}')
+[ "$CODE" = "403" ] && ok "viewer cannot write (403)" || bad "viewer write (got $CODE)"
+
+KEY=$(curl -fsS -X POST "$BASE/api/v1/admin/users/$NUID/api-key" -H "Authorization: Bearer $T" | sed -E 's/.*"api_key":"([^"]+)".*/\1/')
+[ -n "$KEY" ] && curl -fsS "$BASE/api/v1/admin/hosts" -H "x-api-key: $KEY" | grep -q '\[' \
+  && ok "api key auth (viewer)" || bad "api key auth"
+
+curl -fsS "$BASE/api/v1/admin/audit" -H "Authorization: Bearer $T" | grep -q 'user.create' \
+  && ok "audit log records admin writes" || bad "audit log"
+
+# 13) M4：主机元数据 CRUD（DB 事实源）
+HID=$(curl -fsS -X POST "$BASE/api/v1/admin/hosts" -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+  -d '{"name":"managed1","alias":"m1","meta_json":{"labels":{"os":"debian"}}}' \
+  | sed -E 's/.*"id":([0-9]+).*/\1/')
+[ -n "$HID" ] && ok "create host (id=$HID)" || bad "create host"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH "$BASE/api/v1/admin/hosts/$HID" -H "Authorization: Bearer $T" \
+  -H 'content-type: application/json' -d '{"alias":"m1-renamed"}')
+[ "$CODE" = "200" ] && ok "patch host" || bad "patch host (got $CODE)"
+curl -fsS "$BASE/api/v1/hosts" | grep -q 'managed1' && ok "host visible in /hosts" || bad "host visible"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/v1/admin/hosts/$HID" -H "Authorization: Bearer $T")
+[ "$CODE" = "204" ] && ok "delete host" || bad "delete host (got $CODE)"
+
+# 14) M4：外部探测（tcp）
+curl -fsS -X POST "$BASE/api/v1/admin/probes" -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+  -d "{\"id\":\"e2e-tcp\",\"kind\":\"tcp\",\"target\":\"127.0.0.1:$PORT\",\"interval_secs\":5,\"timeout_ms\":1000}" \
+  | grep -q 'e2e-tcp' && ok "create tcp probe" || bad "create tcp probe"
+PROBED=""
+for _ in $(seq 1 20); do
+  P=$(curl -fsS "$BASE/api/v1/probes" || true)
+  echo "$P" | grep -q '"id":"e2e-tcp".*"ok":true' && { PROBED=1; break; }
+  sleep 0.5
+done
+[ -n "$PROBED" ] && ok "probe result ok" || bad "probe result ok"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/v1/admin/probes/e2e-tcp" -H "Authorization: Bearer $T")
+[ "$CODE" = "204" ] && ok "delete probe" || bad "delete probe (got $CODE)"
+
+# 15) SPA
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")
 [ "$CODE" = "200" ] && ok "spa root 200" || bad "spa root (got $CODE)"
 

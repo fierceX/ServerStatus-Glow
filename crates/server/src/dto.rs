@@ -487,3 +487,139 @@ pub struct WindowReq {
     #[serde(default)]
     pub created_by: String,
 }
+
+// ---------- M4：主机元数据 / 用户 / 探测 ----------
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct HostCreateReq {
+    pub name: String,
+    #[serde(default)]
+    pub alias: String,
+    #[serde(default)]
+    pub group_id: String,
+    #[serde(default)]
+    pub meta_json: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct HostUpdateReq {
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub meta_json: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct UserCreateReq {
+    pub username: String,
+    pub password: String,
+    #[serde(default = "default_role_name")]
+    pub role: String,
+    #[serde(default)]
+    pub group_scope: String,
+}
+
+fn default_role_name() -> String {
+    "viewer".into()
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UserDto {
+    pub id: i64,
+    pub username: String,
+    pub role: String,
+    pub group_scope: String,
+    pub created_at: i64,
+}
+
+impl From<&glow_server_core::admin::UserRow> for UserDto {
+    fn from(u: &glow_server_core::admin::UserRow) -> Self {
+        UserDto {
+            id: u.id,
+            username: u.username.clone(),
+            role: u.role.clone(),
+            group_scope: u.group_scope.clone(),
+            created_at: u.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ApiKeyDto {
+    pub user_id: i64,
+    /// 明文只返回一次（DB 只存 sha256）
+    pub api_key: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AuditDto {
+    pub id: i64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub ts: i64,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct ProbeReq {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    #[serde(default = "default_probe_interval")]
+    pub interval_secs: i64,
+    #[serde(default = "default_probe_timeout")]
+    pub timeout_ms: i64,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub labels: String,
+    #[serde(default)]
+    pub rule_binding: String,
+}
+
+fn default_probe_interval() -> i64 {
+    60
+}
+
+fn default_probe_timeout() -> i64 {
+    5000
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProbeDto {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub interval_secs: i64,
+    pub timeout_ms: i64,
+    pub enabled: bool,
+    pub labels: String,
+    pub rule_binding: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProbeLatestDto {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub enabled: bool,
+    pub ts: Option<i64>,
+    pub ok: Option<bool>,
+    pub latency_ms: Option<f64>,
+    pub status_code: Option<i64>,
+    pub detail_json: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct ProbeResultDto {
+    pub id: i64,
+    pub probe_id: String,
+    pub ts: i64,
+    pub ok: bool,
+    pub latency_ms: Option<f64>,
+    pub status_code: Option<i64>,
+    pub detail_json: serde_json::Value,
+}

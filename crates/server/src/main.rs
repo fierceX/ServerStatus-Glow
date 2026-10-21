@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 mod api;
 mod dto;
+mod probes;
 
 #[derive(Parser, Debug)]
 #[command(author, version, about = "ServerStatus-Glow server")]
@@ -209,6 +210,20 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // M4：外部探测 runner（每 5s 检查到期探测）
+    let probe_runner = probes::ProbeRunner::new(store.clone(), queue.clone());
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            match probe_runner.tick().await {
+                Ok(n) if n > 0 => tracing::debug!(probes = n, "probe tick"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "probe tick failed"),
+            }
+        }
+    });
+
     let state: api::AppState = Arc::new(api::AppInner {
         ingest,
         registry,
@@ -257,9 +272,7 @@ async fn seed_hosts(store: &SqliteStore, cfg: &TypedConfig) -> Result<()> {
                 tx.execute(
                     "INSERT INTO hosts(name, alias, group_id, meta_json, created_at, updated_at)
                      VALUES(?1, ?2, ?3, ?4, ?5, ?5)
-                     ON CONFLICT(name) DO UPDATE SET
-                        alias=excluded.alias, group_id=excluded.group_id,
-                        meta_json=excluded.meta_json, updated_at=excluded.updated_at",
+                     ON CONFLICT(name) DO NOTHING",
                     rusqlite::params![h.name, h.alias, h.group_id, h.meta_json.to_string(), now],
                 )?;
             }

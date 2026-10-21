@@ -7,6 +7,7 @@ description = "ServerStatus-Glow server core (no HTTP deps): domain, config, sto
 license = "Apache-2.0"
 
 [dependencies]
+argon2 = "0.5"
 bytes = "1"
 futures-util = { version = "0.3", default-features = false }
 glow-protocol = { path = "../protocol" }

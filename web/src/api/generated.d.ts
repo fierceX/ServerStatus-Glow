@@ -4,6 +4,23 @@
  */
 
 export interface paths {
+    "/api/v1/admin/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/admin/audit */
+        get: operations["admin_audit_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/auth": {
         parameters: {
             query?: never;
@@ -13,7 +30,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** POST /api/v1/admin/auth — JWT */
+        /** POST /api/v1/admin/auth — JWT（DB 用户优先（argon2），回退配置管理员） */
         post: operations["admin_auth"];
         delete?: never;
         options?: never;
@@ -31,11 +48,30 @@ export interface paths {
         /** GET /api/v1/admin/hosts（JWT） */
         get: operations["admin_hosts"];
         put?: never;
-        post?: never;
+        /** POST /api/v1/admin/hosts */
+        post: operations["admin_host_create"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/hosts/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/admin/hosts/{id} */
+        delete: operations["admin_host_delete"];
+        options?: never;
+        head?: never;
+        /** PATCH /api/v1/admin/hosts/{id} */
+        patch: operations["admin_host_update"];
         trace?: never;
     };
     "/api/v1/admin/maintenance": {
@@ -68,6 +104,41 @@ export interface paths {
         post?: never;
         /** DELETE /api/v1/admin/maintenance/{id} */
         delete: operations["admin_maintenance_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/probes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/admin/probes */
+        get: operations["admin_probes_list"];
+        put?: never;
+        /** POST /api/v1/admin/probes */
+        post: operations["admin_probes_upsert"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/probes/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/admin/probes/{id} */
+        delete: operations["admin_probes_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -161,6 +232,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/users": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/admin/users */
+        get: operations["admin_users_list"];
+        put?: never;
+        /** POST /api/v1/admin/users */
+        post: operations["admin_users_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/users/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** DELETE /api/v1/admin/users/{id} */
+        delete: operations["admin_users_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/users/{id}/api-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** POST /api/v1/admin/users/{id}/api-key */
+        post: operations["admin_users_api_key"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/alerts": {
         parameters: {
             query?: never;
@@ -238,6 +361,23 @@ export interface paths {
         };
         /** GET /api/v1/incidents */
         get: operations["api_incidents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/probes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/probes — 每个探测的最新结果 */
+        get: operations["api_probes"];
         put?: never;
         post?: never;
         delete?: never;
@@ -352,6 +492,21 @@ export interface components {
             rule_id: number;
             rule_name: string;
         };
+        ApiKeyDto: {
+            /** @description 明文只返回一次（DB 只存 sha256） */
+            api_key: string;
+            /** Format: int64 */
+            user_id: number;
+        };
+        AuditDto: {
+            action: string;
+            actor: string;
+            /** Format: int64 */
+            id: number;
+            target: string;
+            /** Format: int64 */
+            ts: number;
+        };
         CustomMetricDto: {
             key: string;
             /** Format: double */
@@ -416,6 +571,12 @@ export interface components {
             /** Format: int64 */
             next_cursor?: number | null;
             points: components["schemas"]["HistoryPointDto"][];
+        };
+        HostCreateReq: {
+            alias?: string;
+            group_id?: string;
+            meta_json?: unknown;
+            name: string;
         };
         HostMetaDto: {
             alias: string;
@@ -483,6 +644,11 @@ export interface components {
             /** Format: int64 */
             updated: number;
         };
+        HostUpdateReq: {
+            alias?: string | null;
+            group_id?: string | null;
+            meta_json?: unknown;
+        };
         IncidentDto: {
             ai_summary?: string | null;
             detail_json: unknown;
@@ -507,6 +673,59 @@ export interface components {
             latency_ms?: number | null;
             /** Format: double */
             loss_rate?: number | null;
+        };
+        ProbeDto: {
+            enabled: boolean;
+            id: string;
+            /** Format: int64 */
+            interval_secs: number;
+            kind: string;
+            labels: string;
+            rule_binding: string;
+            target: string;
+            /** Format: int64 */
+            timeout_ms: number;
+            /** Format: int64 */
+            updated_at: number;
+        };
+        ProbeLatestDto: {
+            detail_json?: unknown;
+            enabled: boolean;
+            id: string;
+            kind: string;
+            /** Format: double */
+            latency_ms?: number | null;
+            ok?: boolean | null;
+            /** Format: int64 */
+            status_code?: number | null;
+            target: string;
+            /** Format: int64 */
+            ts?: number | null;
+        };
+        ProbeReq: {
+            enabled?: boolean;
+            id: string;
+            /** Format: int64 */
+            interval_secs?: number;
+            kind: string;
+            labels?: string;
+            rule_binding?: string;
+            target: string;
+            /** Format: int64 */
+            timeout_ms?: number;
+        };
+        ProbeResultDto: {
+            detail_json: unknown;
+            /** Format: int64 */
+            id: number;
+            /** Format: double */
+            latency_ms?: number | null;
+            ok: boolean;
+            probe_id: string;
+            /** Format: int64 */
+            status_code?: number | null;
+            /** Format: int64 */
+            ts: number;
         };
         RegisterReq: {
             code: string;
@@ -586,6 +805,21 @@ export interface components {
             /** Format: int64 */
             up_buckets: number;
         };
+        UserCreateReq: {
+            group_scope?: string;
+            password: string;
+            role?: string;
+            username: string;
+        };
+        UserDto: {
+            /** Format: int64 */
+            created_at: number;
+            group_scope: string;
+            /** Format: int64 */
+            id: number;
+            role: string;
+            username: string;
+        };
         WindowDto: {
             created_by: string;
             /** Format: int64 */
@@ -615,6 +849,25 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    admin_audit_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditDto"][];
+                };
+            };
+        };
+    };
     admin_auth: {
         parameters: {
             query?: never;
@@ -654,6 +907,67 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HostMetaDto"][];
                 };
+            };
+        };
+    };
+    admin_host_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostCreateReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostMetaDto"];
+                };
+            };
+        };
+    };
+    admin_host_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    admin_host_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostUpdateReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -700,6 +1014,65 @@ export interface operations {
         };
     };
     admin_maintenance_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    admin_probes_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeDto"][];
+                };
+            };
+        };
+    };
+    admin_probes_upsert: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProbeReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeDto"];
+                };
+            };
+        };
+    };
+    admin_probes_delete: {
         parameters: {
             query?: never;
             header?: never;
@@ -876,6 +1249,84 @@ export interface operations {
             };
         };
     };
+    admin_users_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserDto"][];
+                };
+            };
+        };
+    };
+    admin_users_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UserCreateReq"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UserDto"];
+                };
+            };
+        };
+    };
+    admin_users_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    admin_users_api_key: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiKeyDto"];
+                };
+            };
+        };
+    };
     api_alerts: {
         parameters: {
             query?: never;
@@ -967,6 +1418,25 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IncidentDto"][];
+                };
+            };
+        };
+    };
+    api_probes: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProbeLatestDto"][];
                 };
             };
         };
