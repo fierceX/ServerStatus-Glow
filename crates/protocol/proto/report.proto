@@ -77,4 +77,13 @@ message ReportRequest {
   repeated NetQuality net_quality = 24;
   repeated CustomMetric custom = 25;
   optional SysInfo sys_info = 26;
+
+  // ---- vnStat 月度流量（可选；与 network_in/out 的“自开机累计”语义不同）----
+  // 仅当客户端启用 vnstat 模式且有可用数据时填写；month 为空表示未启用/无数据。
+  // 服务端将其作为“月流量”的唯一事实源存入 vnstat_monthly，不参与 raw/agg 的 MAX/SUM 派生。
+  uint64 vnstat_month_in = 27;   // 当月累计下行字节（rx）
+  uint64 vnstat_month_out = 28;  // 当月累计上行字节（tx）
+  string vnstat_month = 29;      // "YYYY-MM"（vnstat 的月份标识）
+  string vnstat_iface = 30;      // 汇总的接口（"all" 或多接口逗号分隔；单接口时为接口名）
+  uint64 vnstat_collected_at = 31; // 本次取值时间（UTC 秒）
 }

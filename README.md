@@ -34,6 +34,33 @@ cargo run -p glow-collector -- --config client.toml
 - `GET /healthz`、`GET /openapi.json`
 - `GET /internal/*` — 仅 service token（`x-service-token`），供未来 glow-ai 只读使用
 
+## vnStat 月流量（可选）
+
+默认关闭。开启后客户端把 **vnStat 的当月累计**随上报发送（协议字段 `vnstat_month_in/out/month/iface/collected_at`），
+服务端写入 `vnstat_monthly(host_id, month, iface)`，作为**“月流量”的唯一事实源**；不会与 `network_in/out`
+（网卡自开机累计）或 `agg_stats.net_in_delta`（服务端按区间派生的字节差）混算。
+
+```toml
+# client.toml
+vnstat = true
+vnstat_iface = ""      # 空 = 同月所有接口求和；也可指定 "eth0" / "eth0,eth1"
+vnstat_cmd = ""        # 空 = PATH → 平台默认路径
+vnstat_cache_secs = 60 # vnStat 自身分钟级更新，避免每 tick fork
+```
+
+或 CLI：`--vnstat --vnstat-iface eth0 --vnstat-cmd /opt/homebrew/bin/vnstat`。
+
+平台差异（实现只调用 vnStat CLI，优先 `vnstat --json m`，失败回退 `LC_ALL=C vnstat -m` 文本解析）：
+
+| 平台 | 安装 / 服务 | 可执行文件 | 数据库与权限 |
+|---|---|---|---|
+| Linux | `apt install vnstat && systemctl enable --now vnstat` | `/usr/bin/vnstat` | `/var/lib/vnstat/vnstat.db`；采集器需 root 或 `usermod -aG vnstat <user>` |
+| FreeBSD | `pkg install vnstat && sysrc vnstat_enable=YES && service vnstat start` | `/usr/local/bin/vnstat` | `/var/db/vnstat/vnstat.db`；通常需 root |
+| macOS | `brew install vnstat && brew services start vnstat` | `/opt/homebrew/bin/vnstat`（Apple Silicon）/`/usr/local/bin/vnstat`（Intel） | Homebrew 前缀下 `var/lib/vnstat/vnstat.db`；无需 root |
+
+验证：`vnstat --json m | head` 能输出 JSON；页面卡片显示“月流量”（同时保留“累计流量（自开机）”），
+`GET /api/v1/status` 的 `servers[].vnstat` 可见；未安装/权限不足时只打一次 warn，不影响常规上报。
+
 ## 构建与测试
 
 ```bash
@@ -44,8 +71,8 @@ make openapi                                # 生成 openapi.json + web/src/api/
 ```
 
 - MSRV：1.94（CI：stable 1.96 + 1.94 双 job）
-- 数据库：初始 Schema v1（`schema/schema.sql`）+ 迁移 v2（`schema/migrations/002_registration_codes.sql`，
-  一次性注册码落库）；`PRAGMA user_version` 演进，服务启动时自动迁移。**全新安装**，不兼容、不迁移旧 `stats.db`。
+- 数据库：初始 Schema v1（`schema/schema.sql`）+ 迁移 v2（注册码落库）/v3（`alert_transitions` 自增修复）/
+  v4（`vnstat_monthly` 月流量）；`PRAGMA user_version` 演进，服务启动时自动迁移。**全新安装**，不兼容、不迁移旧 `stats.db`。
 - OpenAPI 契约：`utoipa` DTO 为唯一 REST 契约源，`glow-server --openapi` 导出 `openapi.json`，
   `openapi-typescript` 生成前端类型；CI 做 drift diff。
 - CI：`cargo fmt/clippy/test`（1.96 + 1.94 MSRV）、schema 初始化 + `foreign_key_check` + v2 迁移断言、

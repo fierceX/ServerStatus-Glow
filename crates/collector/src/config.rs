@@ -29,6 +29,15 @@ pub struct ClientConfig {
     pub register_code: Option<String>,
     /// 注册服务地址（默认 = addr 的 origin）
     pub register_addr: Option<String>,
+    /// vnStat 月流量模式（默认关闭）。开启后上报 `vnstat_month_*`；
+    /// `network_in/out` 仍是“自开机累计”，二者语义不同。
+    pub vnstat: bool,
+    /// vnStat 可执行文件（空 = 自动探测：PATH → 平台默认路径）
+    pub vnstat_cmd: String,
+    /// 只统计指定接口（空 = 同一目标月份的所有接口求和）
+    pub vnstat_iface: String,
+    /// vnStat 采样缓存（秒；vnStat 自身按分钟级更新）
+    pub vnstat_cache_secs: u64,
 }
 
 impl Default for ClientConfig {
@@ -49,6 +58,10 @@ impl Default for ClientConfig {
             debug: false,
             register_code: None,
             register_addr: None,
+            vnstat: false,
+            vnstat_cmd: String::new(),
+            vnstat_iface: String::new(),
+            vnstat_cache_secs: 60,
         }
     }
 }
@@ -82,6 +95,9 @@ impl ClientConfig {
         lite: bool,
         debug: bool,
         register_code: Option<&str>,
+        vnstat: bool,
+        vnstat_iface: Option<&str>,
+        vnstat_cmd: Option<&str>,
         config_path: &Path,
     ) -> Result<()> {
         if let Some(a) = addr {
@@ -110,6 +126,15 @@ impl ClientConfig {
         }
         self.lite = lite;
         self.debug = debug;
+        if vnstat {
+            self.vnstat = true;
+        }
+        if let Some(v) = vnstat_iface {
+            self.vnstat_iface = v.to_string();
+        }
+        if let Some(v) = vnstat_cmd {
+            self.vnstat_cmd = v.to_string();
+        }
         if (self.host_id.is_empty() || self.key_id.is_empty() || self.secret.is_empty())
             && register_code.is_none()
             && self.register_code.is_none()

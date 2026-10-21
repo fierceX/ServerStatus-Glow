@@ -137,8 +137,19 @@
       :format="formatBytes"
       class="network-chart"
     />
+    <!-- vnStat 月流量（唯一“月流量”口径）；与下方“累计流量”（自开机）区分 -->
+    <div v-if="server.vnstat" class="flex items-center gap-2">
+      月流量
+      <Bandage class="flex items-center" :title="`vnStat ${server.vnstat.month} · ${server.vnstat.iface}`">
+        <IconDownload class="w-4 h-4" />{{ formatBytes(server.vnstat.rx_bytes, 1) }}
+      </Bandage>
+      <Bandage class="flex items-center">
+        <IconUpload class="w-4 h-4" />{{ formatBytes(server.vnstat.tx_bytes, 1) }}
+      </Bandage>
+      <span class="text-xs text-gray-500">{{ server.vnstat.month }}</span>
+    </div>
     <div v-if="server.network_in !== null && server.network_in !== undefined && !compactMode" class="flex items-center gap-2">
-      流量
+      <span title="自系统启动以来的累计计数（非月流量）">累计流量</span>
       <Bandage class="flex items-center">
         <IconDownload class="w-4 h-4" />{{ formatBytes(server.network_in ?? 0, 1) }}
       </Bandage>

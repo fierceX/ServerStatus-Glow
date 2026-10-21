@@ -93,6 +93,31 @@ impl From<&SysInfoSample> for SysInfoDto {
 
 /// `GET /api/v1/status` 的单主机快照。
 #[derive(Debug, Serialize, ToSchema)]
+pub struct VnstatDto {
+    /// "YYYY-MM"
+    pub month: String,
+    /// 当月累计下行字节（vnStat rx）
+    pub rx_bytes: i64,
+    /// 当月累计上行字节（vnStat tx）
+    pub tx_bytes: i64,
+    pub iface: String,
+    /// 客户端取值时间（UTC 秒）
+    pub collected_at: i64,
+}
+
+impl From<&VnstatSample> for VnstatDto {
+    fn from(v: &VnstatSample) -> Self {
+        VnstatDto {
+            month: v.month.clone(),
+            rx_bytes: v.rx_bytes,
+            tx_bytes: v.tx_bytes,
+            iface: v.iface.clone(),
+            collected_at: v.collected_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct HostSnapshotDto {
     pub host_id: i64,
     pub name: String,
@@ -124,6 +149,8 @@ pub struct HostSnapshotDto {
     pub net_quality: Vec<NetQualityDto>,
     pub custom: Vec<CustomMetricDto>,
     pub sys_info: Option<SysInfoDto>,
+    /// vnStat 月流量（启用且可用时存在；与 network_in/out 的自开机累计不同）
+    pub vnstat: Option<VnstatDto>,
     pub updated: i64,
 }
 
@@ -160,6 +187,7 @@ impl From<&HostSnapshot> for HostSnapshotDto {
             net_quality: s.net_quality.iter().map(NetQualityDto::from).collect(),
             custom: s.custom.iter().map(CustomMetricDto::from).collect(),
             sys_info: s.sys_info.as_ref().map(SysInfoDto::from),
+            vnstat: s.vnstat.as_ref().map(VnstatDto::from),
             updated: s.updated,
         }
     }

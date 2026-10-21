@@ -255,6 +255,29 @@ fn ingest_tx(
         )?;
     }
 
+    // vnStat 月流量（可选）：按 (host, month, iface) 幂等 upsert。
+    // 这是“月流量”的唯一事实源；不参与 stats_raw/agg 的 MAX/SUM 派生。
+    if let Some(v) = &sample.vnstat {
+        tx.execute(
+            "INSERT INTO vnstat_monthly(host_id, month, iface, rx_bytes, tx_bytes, collected_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(host_id, month, iface) DO UPDATE SET
+                rx_bytes=excluded.rx_bytes,
+                tx_bytes=excluded.tx_bytes,
+                collected_at=excluded.collected_at,
+                updated_at=excluded.updated_at",
+            rusqlite::params![
+                host_id,
+                v.month,
+                v.iface,
+                v.rx_bytes,
+                v.tx_bytes,
+                if v.collected_at > 0 { v.collected_at } else { sample.ts },
+                sample.ts
+            ],
+        )?;
+    }
+
     // seq_last 推进（条件写：仅当未被并发推进——单 writer 下恒成立）
     let updated = tx.execute(
         "UPDATE host_credentials SET seq_last=?1 WHERE id=?2 AND seq_last=?3",

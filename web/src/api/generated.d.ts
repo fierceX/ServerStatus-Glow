@@ -624,7 +624,6 @@ export interface components {
             /** Format: int64 */
             updated_at: number;
         };
-        /** @description `GET /api/v1/status` 的单主机快照。 */
         HostSnapshotDto: {
             alias: string;
             /** Format: double */
@@ -677,6 +676,7 @@ export interface components {
             udp?: number | null;
             /** Format: int64 */
             updated: number;
+            vnstat?: null | components["schemas"]["VnstatDto"];
         };
         HostUpdateReq: {
             alias?: string | null;
@@ -853,6 +853,27 @@ export interface components {
             id: number;
             role: string;
             username: string;
+        };
+        /** @description `GET /api/v1/status` 的单主机快照。 */
+        VnstatDto: {
+            /**
+             * Format: int64
+             * @description 客户端取值时间（UTC 秒）
+             */
+            collected_at: number;
+            iface: string;
+            /** @description "YYYY-MM" */
+            month: string;
+            /**
+             * Format: int64
+             * @description 当月累计下行字节（vnStat rx）
+             */
+            rx_bytes: number;
+            /**
+             * Format: int64
+             * @description 当月累计上行字节（vnStat tx）
+             */
+            tx_bytes: number;
         };
         WindowDto: {
             created_by: string;

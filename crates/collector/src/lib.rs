@@ -6,11 +6,13 @@ pub mod config;
 pub mod platform;
 pub mod probe;
 pub mod transport;
+pub mod vnstat;
 
 pub use config::ClientConfig;
 pub use platform::{Collector, SysSample};
 pub use probe::{NetQualityProbe, OnlineProbe};
 pub use transport::Transport;
+pub use vnstat::{VnstatMonth, VnstatSampler};
 
 /// 插件采集器注册表（设计 §10）：配置声明自定义键值指标；值以 f64 上报。
 #[derive(Default, Clone)]

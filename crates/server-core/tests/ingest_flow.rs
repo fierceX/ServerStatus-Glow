@@ -21,7 +21,7 @@ async fn schema_contract_empty_db() {
     let store = SqliteStore::open_ephemeral().unwrap();
     let conn = store.read().unwrap();
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
-    assert_eq!(version, 3, "schema init must migrate to v3");
+    assert_eq!(version, 4, "schema init must migrate to v4");
     // 外键契约：foreign_key_check 必须无违反
     let mut stmt = conn.prepare("PRAGMA foreign_key_check").unwrap();
     let violations: Vec<i64> = stmt
@@ -43,6 +43,7 @@ async fn schema_contract_empty_db() {
         "incidents",
         "notification_outbox",
         "registration_codes",
+        "vnstat_monthly",
     ] {
         let n: i64 = conn
             .query_row(
@@ -262,4 +263,80 @@ fn seq_policy_contract() {
     assert_eq!(check_seq(1, 5), glow_protocol::policy::SeqVerdict::Replay);
     assert_eq!(check_seq(3, 1), glow_protocol::policy::SeqVerdict::Gap);
     assert_eq!(check_seq(0, 0), glow_protocol::policy::SeqVerdict::Gap);
+}
+
+/// vnStat 月流量：协议 → vnstat_monthly（唯一事实源）→ 快照；与 network_in/out 解耦。
+#[tokio::test]
+async fn vnstat_month_is_upserted_and_exposed() {
+    let store = Arc::new(SqliteStore::open_ephemeral().unwrap());
+    let writer = store.open_writer().unwrap();
+    let (queue, handle) = WriteQueue::spawn(writer, 64, 64);
+    let registry = Registry::new(queue.clone(), b"mk");
+    registry.seed_codes(&["c1".into()]).await.unwrap();
+    let ing = IngestService::new(store.clone(), queue, b"mk");
+    let reg = registry.register("c1", Some("vh")).await.unwrap();
+
+    let ts = now();
+    let sign = |seq: u64, ts: i64, rx: u64, tx: u64| {
+        let body = ReportRequest {
+            host_id: reg.host_id.clone(),
+            key_id: reg.key_id.clone(),
+            seq,
+            ts: ts as u64,
+            cpu: 5.0,
+            network_in: 1_000_000, // 自开机累计（与 vnstat 无关）
+            network_out: 2_000_000,
+            network_rx: 100,
+            network_tx: 200,
+            vnstat_month_in: rx,
+            vnstat_month_out: tx,
+            vnstat_month: "2026-10".into(),
+            vnstat_iface: "eth0,eth1".into(),
+            vnstat_collected_at: ts as u64,
+            ..Default::default()
+        };
+        let bytes = body.encode_to_vec();
+        let canonical = hmac::canonical_for_body(&reg.host_id, &reg.key_id, ts, seq, &bytes);
+        let secret = hmac::hex_to_bytes(&reg.secret).unwrap();
+        let sig = hmac::sign_hex(&secret, &canonical);
+        (
+            bytes,
+            IngestHeaders {
+                host_id: reg.host_id.clone(),
+                key_id: reg.key_id.clone(),
+                ts,
+                seq,
+                signature: sig,
+            },
+        )
+    };
+
+    let (b1, h1) = sign(1, ts, 123_456_789, 987_654_321);
+    assert_eq!(ing.ingest(&b1, &h1).await.unwrap(), IngestOutcome::Accepted);
+    // 同一月份更晚的样本：UPsert 覆盖（不是再插一行）
+    let (b2, h2) = sign(2, ts + 1, 200_000_000, 1_000_000_000);
+    assert_eq!(ing.ingest(&b2, &h2).await.unwrap(), IngestOutcome::Accepted);
+
+    let conn = store.read().unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM vnstat_monthly", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1, "one row per (host, month, iface)");
+    let (rx, tx, iface): (i64, i64, String) = conn
+        .query_row("SELECT rx_bytes, tx_bytes, iface FROM vnstat_monthly", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((rx, tx, iface.as_str()), (200_000_000, 1_000_000_000, "eth0,eth1"));
+    drop(conn);
+
+    let svc = SqlQueryService::new(store.clone(), 60);
+    let snap = svc.current_snapshot().await.unwrap();
+    let v = snap[0].vnstat.as_ref().expect("vnstat exposed in snapshot");
+    assert_eq!(v.month, "2026-10");
+    assert_eq!(v.rx_bytes, 200_000_000);
+    assert_eq!(v.tx_bytes, 1_000_000_000);
+    // 自开机累计仍是客户端上报值，未被 vnstat 覆盖
+    assert_eq!(snap[0].network_in, Some(1_000_000));
+    handle.abort();
 }

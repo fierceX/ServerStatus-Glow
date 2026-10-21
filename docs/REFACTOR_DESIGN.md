@@ -1060,7 +1060,7 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 
 - minijinja 模板：保留（通知、状态页文案），删除 rhai。
 - TLS / mTLS：保留，直接定义新配置 `http_tls`（`off/tls/mtls`），不沿用旧 `grpc_tls` 名称或映射。
-- vnstat 月度流量：保留；收敛为单一采集器（去掉 `vnstat_mr` 多分支的 CLI 复杂度）。
+- vnstat 月度流量：**已实现（M5 后补）**：客户端 `vnstat` 模式（JSON 优先/文本回退，Linux/FreeBSD/macOS 路径探测），服务端 `vnstat_monthly` 为月流量唯一事实源，不参与 raw/agg 的 MAX/SUM 派生。
 - hosts_group 动态注册：保留；从内存改为 DB 持久化。
 - `/detail`、`/map`、`/json/*`、`/i` 旧 URL 一律不存在（不重定向）；信息由新 SPA 路由 `/hosts`、`/status`、`/admin` 承载。
 
@@ -1101,6 +1101,7 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 | M4 管理 CRUD / 探测 / 审计 | ✅（后端） | hosts/rules/silences/maintenance/users/API key CRUD；argon2 登录 + 角色（viewer 只读）；`audit_log` 记录全部 admin 写；探测 runner（tcp/http/dns/ssl 握手，证书到期解析待补） |
 | M5 metrics/导出/备份/TLS | ✅ | `/metrics` 文本；export 4 种 kind；VACUUM INTO 每日备份；TLS off/tls/mtls（本地自签证书验证通过） |
 | 前端管理页 / 高级前端 | ✅（P2 除外） | hash 路由 仪表盘/告警/状态页/管理；搜索+分组过滤；告警面板/事故时间线；主机详情抽屉；管理 CRUD；暗色模式；dataZoom；i18n/PWA 后置 |
+| vnStat 月流量（可选） | ✅ | 协议 v27-31；客户端 `crates/collector/src/vnstat.rs`（JSON/文本、多接口、缓存线程）；schema v4 `vnstat_monthly`；`servers[].vnstat`；`scripts/vnstat-e2e.sh` |
 | M6 glow-ai | 本期不做 | 需单独确认 |
 | M5 metrics / 导出 / TLS / 前端能力 | 待开始 | |
 | M6 glow-ai | 本期不做 | 设计 §9；需单独确认 |

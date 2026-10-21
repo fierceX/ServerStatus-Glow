@@ -159,6 +159,7 @@ pub struct Health {
         NetQualityDto,
         CustomMetricDto,
         SysInfoDto,
+        VnstatDto,
         HostMetaDto,
         HistoryPointDto,
         HistoryWindowDto,

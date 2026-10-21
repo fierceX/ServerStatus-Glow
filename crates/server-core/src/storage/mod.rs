@@ -282,9 +282,18 @@ fn check_migrate(conn: &rusqlite::Connection) -> Result<()> {
             )));
         }
     }
-    if version != 3 {
+    if version == 3 {
+        conn.execute_batch(SCHEMA_V4_SQL)?;
+        version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 4 {
+            return Err(ServiceError::internal(format!(
+                "migration v4 left user_version={version}"
+            )));
+        }
+    }
+    if version != 4 {
         return Err(ServiceError::invalid(format!(
-            "unsupported schema user_version={version} (expected 3)"
+            "unsupported schema user_version={version} (expected 4)"
         )));
     }
     Ok(())
@@ -304,8 +313,14 @@ pub const SCHEMA_V3_SQL: &str = include_str!(concat!(
     "/../../schema/migrations/003_alert_transitions_autoid.sql"
 ));
 
+/// v3 → v4：vnStat 月度流量表（月流量唯一事实源；不参与 raw/agg 派生）
+pub const SCHEMA_V4_SQL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../schema/migrations/004_vnstat_monthly.sql"
+));
+
 /// 当前 schema 版本（= 最后一个迁移文件的编号）。
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// 极简只读连接池：上限 = `read_pool_size`；借出时 `Deref`，Drop 时自动归还。
 /// 超过上限时阻塞等待（调用方均在 `spawn_blocking` 中），不会无界开连接。

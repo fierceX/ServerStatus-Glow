@@ -65,7 +65,20 @@ export interface HostSnapshot {
   net_quality: NetQualitySample[]
   custom: CustomSample[]
   sys_info?: SysInfoSample | null
+  /** vnStat 月流量（启用且可用时存在；与 network_in/out 的自开机累计不同） */
+  vnstat?: VnstatInfo | null
   updated: number
+}
+
+export interface VnstatInfo {
+  /** "YYYY-MM" */
+  month: string
+  /** 当月累计下行字节（vnStat rx） */
+  rx_bytes: number
+  /** 当月累计上行字节（vnStat tx） */
+  tx_bytes: number
+  iface: string
+  collected_at: number
 }
 
 export interface HistoryPoint {

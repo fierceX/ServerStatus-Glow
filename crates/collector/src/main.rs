@@ -34,6 +34,15 @@ struct Cli {
     debug: bool,
     #[arg(long)]
     register_code: Option<String>,
+    /// 启用 vnStat 月流量上报（见 README：Linux/FreeBSD/macOS 安装与权限）
+    #[arg(long)]
+    vnstat: bool,
+    /// 只统计指定接口（默认汇总 vnStat 中同月所有接口）
+    #[arg(long)]
+    vnstat_iface: Option<String>,
+    /// vnStat 可执行文件路径（默认自动探测）
+    #[arg(long)]
+    vnstat_cmd: Option<String>,
 }
 
 #[tokio::main]
@@ -62,6 +71,9 @@ async fn main() -> Result<()> {
         cli.lite,
         cli.debug,
         cli.register_code.as_deref(),
+        cli.vnstat,
+        cli.vnstat_iface.as_deref(),
+        cli.vnstat_cmd.as_deref(),
         &cli.config,
     )?;
 
@@ -94,6 +106,23 @@ async fn main() -> Result<()> {
 
     // 平台采集器
     let mut collector = Collector::new(cfg.iface.clone(), cfg.exclude_iface.clone());
+
+    // vnStat 月流量（可选；后台线程缓存，避免每 tick fork）
+    let vnstat = if cfg.vnstat {
+        tracing::info!(
+            cmd = %cfg.vnstat_cmd,
+            iface = %cfg.vnstat_iface,
+            cache_secs = cfg.vnstat_cache_secs,
+            "vnstat month-traffic mode enabled"
+        );
+        Some(glow_collector::vnstat::VnstatSampler::start(
+            cfg.vnstat_cmd.clone(),
+            cfg.vnstat_iface.clone(),
+            cfg.vnstat_cache_secs,
+        ))
+    } else {
+        None
+    };
 
     // 网络质量探测（cu/ct/cm；独立线程）
     let probes = [
@@ -132,6 +161,13 @@ async fn main() -> Result<()> {
             })
             .collect();
         req.custom = plugins.sample();
+        if let Some(v) = vnstat.as_ref().and_then(|s| s.sample()) {
+            req.vnstat_month_in = v.rx_bytes;
+            req.vnstat_month_out = v.tx_bytes;
+            req.vnstat_month = v.month;
+            req.vnstat_iface = v.iface;
+            req.vnstat_collected_at = v.collected_at as u64;
+        }
 
         if req.host_id.is_empty() {
             req.host_id = cfg.host_id.clone();

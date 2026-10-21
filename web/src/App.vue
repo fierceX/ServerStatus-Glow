@@ -160,6 +160,13 @@
             <div>最后上报：{{ selected.ts ? formatTime(selected.ts) : '—' }}</div>
             <div>负载：{{ fmtNum(selected.load_1, 2) }} / {{ fmtNum(selected.load_5, 2) }} / {{ fmtNum(selected.load_15, 2) }}</div>
             <div>网络：↓{{ formatBytes(selected.network_rx ?? 0, 1) }}/s ↑{{ formatBytes(selected.network_tx ?? 0, 1) }}/s</div>
+            <div v-if="selected.vnstat">
+              月流量（{{ selected.vnstat.month }}<span class="text-gray-500"> · {{ selected.vnstat.iface }}</span>）：
+              ↓{{ formatBytes(selected.vnstat.rx_bytes, 1) }} ↑{{ formatBytes(selected.vnstat.tx_bytes, 1) }}
+            </div>
+            <div class="text-xs text-gray-500">
+              累计流量（自开机）：↓{{ formatBytes(selected.network_in ?? 0, 1) }} ↑{{ formatBytes(selected.network_out ?? 0, 1) }}
+            </div>
             <div>T/U/P/T：{{ selected.tcp ?? '—' }} / {{ selected.udp ?? '—' }} / {{ selected.process ?? '—' }} / {{ selected.thread ?? '—' }}</div>
             <div class="flex flex-wrap gap-1 pt-1">
               <Bandage v-for="(v, k) in labelsOf(selected)" :key="k">

@@ -329,6 +329,7 @@ impl QueryService for SqlQueryService {
                                 net_quality: vec![],
                                 custom: vec![],
                                 sys_info,
+                                vnstat: None,
                                 updated: 0,
                             },
                             ts,
@@ -372,6 +373,26 @@ impl QueryService for SqlQueryService {
                             })?
                             .collect::<std::result::Result<Vec<_>, _>>()?;
                         snap.net_quality = nqs;
+
+                        // vnStat 月流量（唯一事实源；与 network_in/out 的自开机累计无关）
+                        use rusqlite::OptionalExtension;
+                        snap.vnstat = conn
+                            .query_row(
+                                "SELECT month, rx_bytes, tx_bytes, iface, collected_at
+                                 FROM vnstat_monthly WHERE host_id=?1
+                                 ORDER BY month DESC, updated_at DESC LIMIT 1",
+                                [snap.host_id],
+                                |r| {
+                                    Ok(VnstatSample {
+                                        month: r.get(0)?,
+                                        rx_bytes: r.get(1)?,
+                                        tx_bytes: r.get(2)?,
+                                        iface: r.get(3)?,
+                                        collected_at: r.get(4)?,
+                                    })
+                                },
+                            )
+                            .optional()?;
                     }
                     out.push(snap);
                 }

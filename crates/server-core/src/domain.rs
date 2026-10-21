@@ -85,6 +85,7 @@ pub struct StatSample {
     pub net_quality: Vec<NetQualitySample>,
     pub custom: Vec<CustomSample>,
     pub sys_info: Option<SysInfoSample>,
+    pub vnstat: Option<VnstatSample>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -107,6 +108,19 @@ pub struct NetQualitySample {
 pub struct CustomSample {
     pub key: String,
     pub value: Option<f64>,
+}
+
+/// vnStat 月度流量（可选）：与 `network_in/out`（自开机累计）语义不同，
+/// 服务端把它作为“月流量”的唯一事实源。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VnstatSample {
+    /// "YYYY-MM"
+    pub month: String,
+    pub rx_bytes: i64,
+    pub tx_bytes: i64,
+    /// "all" 或接口名/逗号列表
+    pub iface: String,
+    pub collected_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -169,6 +183,7 @@ pub struct HostSnapshot {
     pub net_quality: Vec<NetQualitySample>,
     pub custom: Vec<CustomSample>,
     pub sys_info: Option<SysInfoSample>,
+    pub vnstat: Option<VnstatSample>,
     pub updated: i64,
 }
 
@@ -360,6 +375,21 @@ impl StatSample {
                 })
                 .collect(),
             sys_info,
+            vnstat: if pb.vnstat_month.is_empty() || (pb.vnstat_month_in == 0 && pb.vnstat_month_out == 0) {
+                None
+            } else {
+                Some(VnstatSample {
+                    month: pb.vnstat_month,
+                    rx_bytes: opt_u64(pb.vnstat_month_in).unwrap_or(0),
+                    tx_bytes: opt_u64(pb.vnstat_month_out).unwrap_or(0),
+                    iface: if pb.vnstat_iface.is_empty() {
+                        "all".to_string()
+                    } else {
+                        pb.vnstat_iface
+                    },
+                    collected_at: opt_u64(pb.vnstat_collected_at).unwrap_or(0),
+                })
+            },
         })
     }
 }

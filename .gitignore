@@ -14,3 +14,4 @@ $DIR/
 .DS_Store
 .server_status_sys_id
 secrets.toml
+config.local.toml
