@@ -37,6 +37,8 @@ message SysInfo {
   string cpu_vendor_id = 8;
   uint64 boot_time = 9;
   string client_version = 10;
+  // 发行版标识（linux: /etc/os-release 的 ID，如 debian/ubuntu/arch；macos/freebsd/windows/android）
+  string os_distro = 11;
 }
 
 message ReportRequest {

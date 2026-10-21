@@ -127,6 +127,8 @@ pub struct VnstatSample {
 pub struct SysInfoSample {
     pub host_name: String,
     pub os_name: String,
+    /// 发行版 ID（debian/ubuntu/…；非 Linux 为 macos/freebsd/windows）
+    pub os_distro: String,
     pub os_arch: String,
     pub os_release: String,
     pub kernel_version: String,
@@ -314,6 +316,7 @@ impl StatSample {
         let sys_info = pb.sys_info.as_ref().map(|s| SysInfoSample {
             host_name: s.host_name.clone(),
             os_name: s.os_name.clone(),
+            os_distro: s.os_distro.clone(),
             os_arch: s.os_arch.clone(),
             os_release: s.os_release.clone(),
             kernel_version: s.kernel_version.clone(),

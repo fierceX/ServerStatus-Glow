@@ -37,6 +37,7 @@ impl Collector {
         let sys_info = SysSample {
             host_name: sysctl_string("kern.hostname").unwrap_or_default(),
             os_name: std::env::consts::OS.to_string(),
+            os_distro: "freebsd".to_string(),
             os_arch: std::env::consts::ARCH.to_string(),
             os_release: sysctl_string("kern.osrelease").unwrap_or_default(),
             kernel_version: sysctl_string("kern.version").unwrap_or_default(),
@@ -92,6 +93,7 @@ impl Collector {
             Some(SysInfo {
                 host_name: self.sys_info.host_name.clone(),
                 os_name: self.sys_info.os_name.clone(),
+                os_distro: self.sys_info.os_distro.clone(),
                 os_arch: self.sys_info.os_arch.clone(),
                 os_release: self.sys_info.os_release.clone(),
                 kernel_version: self.sys_info.kernel_version.clone(),

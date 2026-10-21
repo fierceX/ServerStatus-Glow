@@ -57,8 +57,18 @@ export function locationOf(server: HostSnapshot): string {
  * 未知名称返回 ''（不渲染图标，避免 404）。
  */
 export function osOf(server: HostSnapshot): string {
-  const raw = (labelsOf(server).os || server.sys_info?.os_name || '').toLowerCase().trim()
-  return normalizeOs(raw)
+  const info = server.sys_info
+  const candidates = [labelsOf(server).os, info?.os_distro, info?.os_name]
+  for (const c of candidates) {
+    const normalized = normalizeOs((c || '').toLowerCase().trim())
+    if (normalized)
+      return normalized
+  }
+  // 未知发行版（如 fedora/alpine/gentoo）回退通用 Linux 图标，而不是不显示
+  const osName = (info?.os_name || '').toLowerCase()
+  if (osName.includes('linux'))
+    return 'linux'
+  return ''
 }
 
 const OS_ALIASES: Record<string, string> = {
@@ -74,6 +84,8 @@ const OS_ALIASES: Record<string, string> = {
   almalinux: 'centos',
   window: 'windows',
   win: 'windows',
+  raspbian: 'raspberry',
+  manjaro: 'arch',
 }
 
 const OS_KNOWN = new Set([

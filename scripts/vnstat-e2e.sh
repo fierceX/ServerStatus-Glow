@@ -26,12 +26,12 @@ cat > "$DIR/fake-vnstat" <<'EOF'
 #!/bin/sh
 if [ "$1" = "--json" ]; then
   cat <<JSON
-{"vnstatversion":"2.12","jsonversion":"1","interfaces":[
- {"name":"eth0","traffic":{"months":[
-   {"id":"2026-09","date":{"year":2026,"month":9},"rx":1,"tx":2},
-   {"id":"2026-10","date":{"year":2026,"month":10},"rx":100000000,"tx":900000000}]}},
- {"name":"eth1","traffic":{"months":[
-   {"id":"2026-10","date":{"year":2026,"month":10},"rx":23456789,"tx":87654321}]}}
+{"vnstatversion":"2.12","jsonversion":"2","interfaces":[
+ {"name":"eth0","traffic":{"month":[
+   {"id":5,"date":{"year":2026,"month":9},"rx":1,"tx":2},
+   {"id":6,"date":{"year":2026,"month":10},"rx":100000000,"tx":900000000}]}},
+ {"name":"eth1","traffic":{"month":[
+   {"id":3,"date":{"year":2026,"month":10},"rx":23456789,"tx":87654321}]}}
 ]}
 JSON
   exit 0

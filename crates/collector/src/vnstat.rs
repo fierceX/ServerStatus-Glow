@@ -131,25 +131,44 @@ fn query(configured_cmd: &str, iface: &str) -> std::result::Result<VnstatMonth, 
 
 #[derive(Debug, Deserialize)]
 struct JsonRoot {
+    /// vnStat 1.x 输出 "1"；2.x 输出 "2"
+    #[serde(default)]
+    jsonversion: String,
     #[serde(default)]
     interfaces: Vec<JsonInterface>,
 }
 #[derive(Debug, Deserialize)]
 struct JsonInterface {
+    /// vnStat 2.x
     #[serde(default)]
     name: String,
+    /// vnStat 1.x
+    #[serde(default)]
+    id: String,
     #[serde(default)]
     traffic: JsonTraffic,
 }
 #[derive(Debug, Default, Deserialize)]
 struct JsonTraffic {
+    /// vnStat 2.x（`--json m`）
+    #[serde(default)]
+    month: Vec<JsonMonth>,
+    /// vnStat 1.x
     #[serde(default)]
     months: Vec<JsonMonth>,
 }
 #[derive(Debug, Deserialize)]
+struct JsonDate {
+    year: i32,
+    month: u32,
+}
+#[derive(Debug, Deserialize)]
 struct JsonMonth {
+    /// vnStat 的 `id` 只是序号（1..N），**不是** "YYYY-MM"
     #[serde(default)]
-    id: String,
+    id: serde_json::Value,
+    #[serde(default)]
+    date: Option<JsonDate>,
     #[serde(default)]
     rx: u64,
     #[serde(default)]
@@ -157,18 +176,24 @@ struct JsonMonth {
 }
 
 /// 解析 `vnstat --json m` 输出。返回 `None` 表示 JSON 合法但无月度数据。
+///
+/// **单位**：vnStat 1.x（jsonversion="1"）的 rx/tx 是 **KiB**，必须 ×1024；
+/// vnStat 2.x 已经是 **bytes**。旧版客户端也是这样处理的。
 pub fn parse_json(bytes: &[u8], iface_filter: &str) -> std::result::Result<Option<VnstatMonth>, String> {
     let root: JsonRoot = match serde_json::from_slice(bytes) {
         Ok(v) => v,
         Err(_) => return Ok(None), // 非 JSON（旧版/错误输出）→ 交给文本回退
     };
-    // 选定目标月份：所有（或指定）接口最新月份的最大值
+    let factor: u64 = if root.jsonversion == "1" { 1024 } else { 1 };
+
+    // 选定目标月份：所有（或指定）接口最新月份的最大值（按 date，而不是 id）
     let mut target: Option<String> = None;
     for itf in &root.interfaces {
-        if !iface_selected(&itf.name, iface_filter) {
+        let name = itf_name(itf);
+        if !iface_selected(name, iface_filter) {
             continue;
         }
-        if let Some(m) = itf.traffic.months.iter().map(month_key).max() {
+        if let Some(m) = months_of(itf).iter().filter_map(month_key).max() {
             if target.as_deref().is_none_or(|t| m.as_str() > t) {
                 target = Some(m);
             }
@@ -181,13 +206,17 @@ pub fn parse_json(bytes: &[u8], iface_filter: &str) -> std::result::Result<Optio
     let mut tx = 0_u64;
     let mut used: Vec<String> = Vec::new();
     for itf in &root.interfaces {
-        if !iface_selected(&itf.name, iface_filter) {
+        let name = itf_name(itf);
+        if !iface_selected(name, iface_filter) {
             continue;
         }
-        if let Some(m) = itf.traffic.months.iter().find(|m| month_key(m) == target) {
-            rx = rx.saturating_add(m.rx);
-            tx = tx.saturating_add(m.tx);
-            used.push(itf.name.clone());
+        if let Some(m) = months_of(itf)
+            .iter()
+            .find(|m| month_key(m).as_deref() == Some(target.as_str()))
+        {
+            rx = rx.saturating_add(m.rx.saturating_mul(factor));
+            tx = tx.saturating_add(m.tx.saturating_mul(factor));
+            used.push(name.to_string());
         }
     }
     if used.is_empty() {
@@ -212,16 +241,37 @@ pub fn parse_json(bytes: &[u8], iface_filter: &str) -> std::result::Result<Optio
     }))
 }
 
-fn month_key(m: &JsonMonth) -> String {
-    if !m.id.is_empty() {
-        // vnstat 的 id 形如 "2026-10"；个别版本是 "2026-10-01"，截断到月
-        let mut it = m.id.split('-');
-        match (it.next(), it.next()) {
-            (Some(y), Some(mo)) => format!("{y}-{mo}"),
-            _ => m.id.clone(),
-        }
+fn months_of(itf: &JsonInterface) -> &[JsonMonth] {
+    if !itf.traffic.month.is_empty() {
+        &itf.traffic.month
     } else {
-        String::new()
+        &itf.traffic.months
+    }
+}
+
+fn itf_name(itf: &JsonInterface) -> &str {
+    if !itf.name.is_empty() {
+        &itf.name
+    } else {
+        &itf.id
+    }
+}
+
+/// 真实 vnStat JSON 的月份来自 `date{year,month}`；只有在缺少 date 时才退回字符串 id
+/// （形如 "2026-10" 的伪 JSON/测试数据）。
+fn month_key(m: &JsonMonth) -> Option<String> {
+    if let Some(d) = &m.date {
+        return Some(format!("{:04}-{:02}", d.year, d.month));
+    }
+    match &m.id {
+        serde_json::Value::String(s) if s.len() >= 7 => {
+            let mut it = s.split('-');
+            match (it.next(), it.next()) {
+                (Some(y), Some(mo)) => Some(format!("{y}-{mo}")),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
@@ -364,22 +414,34 @@ fn now_secs() -> i64 {
 mod tests {
     use super::*;
 
-    const JSON_TWO_IFACES: &str = r#"{
+    const JSON_V2_TWO_IFACES: &str = r#"{
       "vnstatversion":"2.12",
+      "jsonversion":"2",
+      "interfaces":[
+        {"name":"eth0","traffic":{"month":[
+           {"id":5,"date":{"year":2026,"month":9},"rx":100,"tx":200},
+           {"id":6,"date":{"year":2026,"month":10},"rx":1000,"tx":2000}
+        ]}},
+        {"name":"eth1","traffic":{"month":[
+           {"id":3,"date":{"year":2026,"month":10},"rx":300,"tx":400}
+        ]}}
+      ]}"#;
+
+    const JSON_V1_TWO_IFACES: &str = r#"{
+      "vnstatversion":"1.18",
       "jsonversion":"1",
       "interfaces":[
-        {"name":"eth0","traffic":{"months":[
-           {"id":"2026-09","date":{"year":2026,"month":9},"rx":100,"tx":200},
-           {"id":"2026-10","date":{"year":2026,"month":10},"rx":1000,"tx":2000}
+        {"id":"eth0","traffic":{"months":[
+           {"id":0,"date":{"year":2026,"month":10},"rx":100,"tx":200}
         ]}},
-        {"name":"eth1","traffic":{"months":[
-           {"id":"2026-10","date":{"year":2026,"month":10},"rx":300,"tx":400}
+        {"id":"eth1","traffic":{"months":[
+           {"id":0,"date":{"year":2026,"month":10},"rx":1,"tx":2}
         ]}}
       ]}"#;
 
     #[test]
-    fn json_sums_all_ifaces_for_latest_month() {
-        let v = parse_json(JSON_TWO_IFACES.as_bytes(), "").unwrap().unwrap();
+    fn json_v2_sums_all_ifaces_for_latest_month() {
+        let v = parse_json(JSON_V2_TWO_IFACES.as_bytes(), "").unwrap().unwrap();
         assert_eq!(v.month, "2026-10");
         assert_eq!(v.rx_bytes, 1300);
         assert_eq!(v.tx_bytes, 2400);
@@ -388,11 +450,21 @@ mod tests {
     }
 
     #[test]
-    fn json_filters_single_iface() {
-        let v = parse_json(JSON_TWO_IFACES.as_bytes(), "eth1").unwrap().unwrap();
+    fn json_v2_filters_single_iface() {
+        let v = parse_json(JSON_V2_TWO_IFACES.as_bytes(), "eth1").unwrap().unwrap();
         assert_eq!(v.rx_bytes, 300);
         assert_eq!(v.tx_bytes, 400);
         assert_eq!(v.iface, "eth1");
+    }
+
+    /// vnStat 1.x 的 rx/tx 单位是 KiB；必须 ×1024 才是 bytes
+    #[test]
+    fn json_v1_is_converted_from_kib_to_bytes() {
+        let v = parse_json(JSON_V1_TWO_IFACES.as_bytes(), "").unwrap().unwrap();
+        assert_eq!(v.month, "2026-10");
+        assert_eq!(v.rx_bytes, (100 + 1) * 1024);
+        assert_eq!(v.tx_bytes, (200 + 2) * 1024);
+        assert_eq!(v.iface, "eth0,eth1");
     }
 
     #[test]

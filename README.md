@@ -58,7 +58,7 @@ vnstat_cache_secs = 60 # vnStat 自身分钟级更新，避免每 tick fork
 | FreeBSD | `pkg install vnstat && sysrc vnstat_enable=YES && service vnstat start` | `/usr/local/bin/vnstat` | `/var/db/vnstat/vnstat.db`；通常需 root |
 | macOS | `brew install vnstat && brew services start vnstat` | `/opt/homebrew/bin/vnstat`（Apple Silicon）/`/usr/local/bin/vnstat`（Intel） | Homebrew 前缀下 `var/lib/vnstat/vnstat.db`；无需 root |
 
-验证：`vnstat --json m | head` 能输出 JSON；页面卡片显示“月流量”（同时保留“累计流量（自开机）”），
+验证：`vnstat --json m | head` 能输出 JSON；页面卡片显示“月流量”（**不带月份标签**，计量周期由主机 vnstat 配置/`MonthRotate` 决定，不一定是自然月；同时保留“累计流量（自开机）”），
 `GET /api/v1/status` 的 `servers[].vnstat` 可见；未安装/权限不足时只打一次 warn，不影响常规上报。
 
 ## 构建与测试
@@ -75,6 +75,10 @@ make cross                                  # 交叉构建 Linux musl + FreeBSD�
   `brew install zig`、`cargo install cargo-zigbuild`；产物在 `target/<triple>/release/`。
 - Linux musl 为**静态** ELF；FreeBSD 产物为 `FreeBSD 14` ELF，仅依赖 `libc.so.7/libm.so.5/libthr.so.3`
   （采集器 FreeBSD 实现走 `sysctl/getifaddrs/getfsstat`，不链接 `libkvm/libgeom/libdevstat` 等系统库）。
+- **vnStat 单位换算**：JSON 输出优先，且按版本处理单位——`jsonversion=1`（vnStat 1.x）的 `rx/tx` 是 **KiB**，
+  解析时 ×1024；`jsonversion=2`（vnStat 2.x）已是 **bytes**。月份取 `date{year,month}`（`id` 只是序号），
+  接口名 v1=`id`、v2=`name`；无 JSON 时回退 `LC_ALL=C vnstat -m` 文本（KiB/MiB/GiB→bytes）。
+  服务端/API/前端统一以 **bytes** 存储与格式化。
 - **ZFS 统计口径**：FreeBSD（以及 Linux 上检测到 ZFS 时）用 `zpool list -Hp -o name,size,allocated,free,health`
   显示**存储池**（mount=池名，fs=zfs），并跳过 `getfsstat/sysinfo` 返回的 **数据集** 挂载点
   （否则会显示 `/pool/dataset1` 等一堆条目且容量含义混淆）。`zpool` 不可用时只告警一次并跳过数据集，不展示错误数据。

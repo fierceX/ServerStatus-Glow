@@ -380,7 +380,7 @@ impl QueryService for SqlQueryService {
                             .query_row(
                                 "SELECT month, rx_bytes, tx_bytes, iface, collected_at
                                  FROM vnstat_monthly WHERE host_id=?1
-                                 ORDER BY month DESC, updated_at DESC LIMIT 1",
+                                 ORDER BY updated_at DESC, month DESC LIMIT 1",
                                 [snap.host_id],
                                 |r| {
                                     Ok(VnstatSample {

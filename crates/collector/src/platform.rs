@@ -11,6 +11,8 @@ use std::collections::HashSet;
 pub struct SysSample {
     pub host_name: String,
     pub os_name: String,
+    /// 发行版 ID（debian/ubuntu/arch/…；非 Linux 为 macos/freebsd/windows/android）
+    pub os_distro: String,
     pub os_arch: String,
     pub os_release: String,
     pub kernel_version: String,
@@ -77,6 +79,7 @@ impl Collector {
         let sys_info = SysSample {
             host_name: sysinfo::System::host_name().unwrap_or_default(),
             os_name: std::env::consts::OS.to_string(),
+            os_distro: detect_os_distro(),
             os_arch: std::env::consts::ARCH.to_string(),
             os_release: sysinfo::System::long_os_version().unwrap_or_default(),
             kernel_version: sysinfo::System::kernel_version().unwrap_or_default(),
@@ -189,6 +192,7 @@ impl Collector {
             Some(SysInfo {
                 host_name: self.sys_info.host_name.clone(),
                 os_name: self.sys_info.os_name.clone(),
+                os_distro: self.sys_info.os_distro.clone(),
                 os_arch: self.sys_info.os_arch.clone(),
                 os_release: self.sys_info.os_release.clone(),
                 kernel_version: self.sys_info.kernel_version.clone(),
@@ -234,6 +238,45 @@ impl Collector {
     }
 }
 
+/// 发行版识别：Linux 读 `/etc/os-release` 的 `ID`（如 debian/ubuntu/centos/arch），
+/// 其他平台直接用 OS 名。前端据此选择 `/image/os/<distro>.svg`，避免所有 Linux 都显示成 penguin。
+pub(crate) fn detect_os_distro() -> String {
+    if cfg!(target_os = "macos") {
+        "macos".into()
+    } else if cfg!(target_os = "windows") {
+        "windows".into()
+    } else if cfg!(target_os = "freebsd") {
+        "freebsd".into()
+    } else if cfg!(target_os = "android") {
+        "android".into()
+    } else {
+        std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|t| parse_os_release(&t))
+            .unwrap_or_else(|| "linux".into())
+    }
+}
+
+/// 从 os-release 文本提取 `ID=`（去引号、小写）；`ID_LIKE` 仅作兜底。
+pub(crate) fn parse_os_release(text: &str) -> Option<String> {
+    let mut like = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("ID=") {
+            let id = v.trim().trim_matches('"').trim_matches('\'').to_lowercase();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        } else if let Some(v) = line.strip_prefix("ID_LIKE=") {
+            let id = v.trim().trim_matches('"').trim_matches('\'').to_lowercase();
+            if !id.is_empty() {
+                like = Some(id.split_whitespace().next().unwrap_or("linux").to_string());
+            }
+        }
+    }
+    like
+}
+
 /// zpool 池级容量（设计/旧版经验：ZFS 必须用 `zpool list` 统计**存储池**，
 /// 不能用 getfsstat/sysinfo 的 **数据集** 挂载点，否则会显示一堆 `/mypool/xxx` 数据集且容量含义错误）。
 ///
@@ -248,10 +291,7 @@ pub(crate) fn zpool_pools() -> Vec<DiskInfo> {
         &["/sbin/zpool", "/usr/sbin/zpool", "/usr/local/sbin/zpool", "zpool"]
     };
     for cmd in candidates {
-        if let Ok(out) = std::process::Command::new(cmd)
-            .args(["-Hp", "-o", "name,size,allocated,free,health"])
-            .output()
-        {
+        if let Ok(out) = std::process::Command::new(cmd).args(ZPOOL_ARGS).output() {
             if out.status.success() && !out.stdout.is_empty() {
                 let pools = parse_zpool_list(&String::from_utf8_lossy(&out.stdout));
                 if !pools.is_empty() {
@@ -262,6 +302,10 @@ pub(crate) fn zpool_pools() -> Vec<DiskInfo> {
     }
     Vec::new()
 }
+
+/// **必须带 `list` 子命令**：FreeBSD 的 zpool 缺少 list 会打印 usage 并退出 2。
+#[cfg(unix)]
+pub(crate) const ZPOOL_ARGS: [&str; 4] = ["list", "-Hp", "-o", "name,size,allocated,free,health"];
 
 /// 解析 `zpool list -Hp`（tab 分隔）。非法/全零行跳过。
 #[cfg(unix)]
@@ -402,6 +446,29 @@ pub use crate::platform_freebsd::Collector;
 #[cfg(test)]
 mod zpool_tests {
     use super::*;
+
+    #[test]
+    fn parses_os_release_id_and_like() {
+        assert_eq!(
+            parse_os_release("NAME=Debian\nID=debian\nVERSION_ID=12\n").as_deref(),
+            Some("debian")
+        );
+        assert_eq!(
+            parse_os_release("ID=\"ubuntu\"\nID_LIKE=debian\n").as_deref(),
+            Some("ubuntu")
+        );
+        assert_eq!(
+            parse_os_release("NAME=Alpine\nID_LIKE=alpine linux\n").as_deref(),
+            Some("alpine")
+        );
+        assert_eq!(parse_os_release("PRETTY_NAME=x\n"), None);
+    }
+
+    #[test]
+    fn zpool_argv_must_start_with_list() {
+        assert_eq!(ZPOOL_ARGS[0], "list");
+        assert!(ZPOOL_ARGS.contains(&"-Hp"));
+    }
 
     #[test]
     fn parses_pool_rows_and_skips_bad_lines() {

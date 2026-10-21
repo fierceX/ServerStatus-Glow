@@ -161,7 +161,7 @@
             <div>负载：{{ fmtNum(selected.load_1, 2) }} / {{ fmtNum(selected.load_5, 2) }} / {{ fmtNum(selected.load_15, 2) }}</div>
             <div>网络：↓{{ formatBytes(selected.network_rx ?? 0, 1) }}/s ↑{{ formatBytes(selected.network_tx ?? 0, 1) }}/s</div>
             <div v-if="selected.vnstat">
-              月流量（{{ selected.vnstat.month }}<span class="text-gray-500"> · {{ selected.vnstat.iface }}</span>）：
+              月流量（vnStat 计量周期<span class="text-gray-500"> · {{ selected.vnstat.iface }}</span>）：
               ↓{{ formatBytes(selected.vnstat.rx_bytes, 1) }} ↑{{ formatBytes(selected.vnstat.tx_bytes, 1) }}
             </div>
             <div class="text-xs text-gray-500">

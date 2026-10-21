@@ -23,6 +23,8 @@ export interface CustomSample {
 export interface SysInfoSample {
   host_name: string
   os_name: string
+  /** 发行版 ID（debian/ubuntu/…；非 Linux 为 macos/freebsd/windows） */
+  os_distro?: string | null
   os_arch: string
   os_release: string
   kernel_version: string
