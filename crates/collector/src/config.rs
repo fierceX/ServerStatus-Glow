@@ -185,4 +185,14 @@ mod tests {
         let parsed: ClientConfig = toml::from_str("net_quality = true").unwrap();
         assert!(parsed.net_quality);
     }
+
+    #[test]
+    fn packaged_client_toml_example_parses() {
+        let parsed: ClientConfig = toml::from_str(include_str!("../../../packaging/client.toml.example")).unwrap();
+        assert_eq!(parsed.addr, "http://127.0.0.1:8080/report");
+        assert_eq!(parsed.interval, 5);
+        assert!(!parsed.vnstat);
+        assert!(!parsed.net_quality);
+        assert!(parsed.exclude_iface.iter().any(|x| x == "docker"));
+    }
 }

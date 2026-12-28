@@ -1,0 +1,28 @@
+#!/bin/sh
+# PROVIDE: glow_collector
+# REQUIRE: NETWORKING
+# KEYWORD: shutdown
+#
+# /etc/rc.conf 或 /etc/rc.conf.local 可配置：
+#   glow_collector_enable="YES"
+#   glow_collector_user="root"
+#   glow_collector_config="/opt/ServerStatus/client.toml"
+
+. /etc/rc.subr
+
+name=glow_collector
+rcvar=glow_collector_enable
+
+load_rc_config "$name"
+
+: ${glow_collector_enable:="NO"}
+: ${glow_collector_user:="root"}
+: ${glow_collector_config:="/opt/ServerStatus/client.toml"}
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+procname="/usr/local/bin/glow-collector"
+
+command_args="-p ${pidfile} -f -S -T ${name} -u ${glow_collector_user} /usr/local/bin/glow-collector --config ${glow_collector_config}"
+
+run_rc_command "$1"

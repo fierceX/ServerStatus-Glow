@@ -110,6 +110,25 @@ net_quality = true
 （`cu/ct/cm.tz.cloudcpp.com:80`），结果随上报写入 `net_quality`，`/api/v1/status` 的
 `servers[].net_quality` 可见；关闭时上报的 `net_quality` 为空，前端不显示该段。
 
+## 部署发布（Linux / FreeBSD）
+
+按目标平台与组件交叉构建并生成可直接安装的部署包（服务端/客户端分开打包）：
+
+```bash
+./scripts/deploy-release.sh --platform linux --component server
+./scripts/deploy-release.sh --platform freebsd --component collector
+./scripts/deploy-release.sh --platform all --component all
+# 可选参数：--arch x86_64|aarch64、--out DIR、--skip-build、--skip-web
+```
+
+- `--platform`：`linux`、`freebsd` 或 `all`（默认 `all`）；`--component`：`server`、`collector`（别名 `client`）或 `all`（默认 `all`）。
+- 产物在 `dist/deploy/`：`glow-server-<platform>-<arch>-<version>.tar.gz`、`glow-collector-<platform>-<arch>-<version>.tar.gz`、`sha256sums.txt`。
+- 服务端包：`glow-server`、`web/` 静态资源、`config.toml`、Linux systemd 单元或 FreeBSD `rc.d/glow_server`、`install.sh`。
+- 客户端包：`glow-collector`、`client.toml.example`、Linux systemd 单元或 FreeBSD `rc.d/glow_collector`、`install.sh`。
+- 安装：解压后 `cd glow-server`（或 `glow-collector`），执行 `sudo ./install.sh`；加 `--enable` 同时 enable 并启动服务。
+  默认路径：二进制 `/usr/local/bin/`、配置与数据 `/opt/ServerStatus/`、服务端静态资源 `/usr/share/glow/web/`；安装不会覆盖已有的 `config.toml` / `.env` / `client.toml`。
+- 构建依赖：`zig`、`cargo-zigbuild`、`rustup target add <triple>`（服务端还需 `pnpm`；可用 `--skip-web` 复用已有 `web/dist`）。
+
 ## 构建与测试
 
 ```bash

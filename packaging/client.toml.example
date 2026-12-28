@@ -1,0 +1,30 @@
+# ServerStatus-Glow 客户端配置示例（安装到 /opt/ServerStatus/client.toml）
+addr = "http://127.0.0.1:8080/report"
+host_id = ""
+key_id = ""
+secret = ""
+interval = 5
+
+# 监控网卡：空 = 全部；exclude_iface 排除常见虚拟网卡
+iface = []
+exclude_iface = ["lo", "docker", "vnet", "veth", "vmbr", "kube", "br-"]
+
+# 0=自动, 1=ipv4, 2=ipv6, 3=both
+online = 0
+# 精简模式：静态信息仅每分钟上报一次
+lite = false
+debug = false
+
+# 可选：vnStat 月流量（需先安装 vnStat）
+vnstat = false
+vnstat_cmd = ""
+vnstat_iface = ""
+vnstat_cache_secs = 60
+
+# 可选：网络质量探测（默认关闭；开启后向 cu/ct/cm 三个目标发 TCP 握手）
+net_quality = false
+
+# 首次注册可使用一次性注册码（服务端 registration_codes）：
+#   glow-collector --config /opt/ServerStatus/client.toml \
+#     --register-code <CODE> --addr http://<server>:8080/report
+# 注册成功后 host_id/key_id/secret 会写回 client.toml，register_code 自动清空。
