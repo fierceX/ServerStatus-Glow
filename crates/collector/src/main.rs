@@ -5,7 +5,7 @@ use anyhow::Result;
 use clap::Parser;
 use glow_collector::config::ClientConfig;
 use glow_collector::platform::Collector;
-use glow_collector::probe::{NetQualityProbe, OnlineProbe};
+use glow_collector::probe::OnlineProbe;
 use glow_collector::transport::{SendOutcome, Transport};
 use glow_collector::PluginCollector;
 use std::path::PathBuf;
@@ -43,6 +43,9 @@ struct Cli {
     /// vnStat 可执行文件路径（默认自动探测）
     #[arg(long)]
     vnstat_cmd: Option<String>,
+    /// 启用网络质量探测（cu/ct/cm 三个目标 TCP 握手；默认关闭，不产生外连）
+    #[arg(long)]
+    net_quality: bool,
 }
 
 #[tokio::main]
@@ -74,6 +77,7 @@ async fn main() -> Result<()> {
         cli.vnstat,
         cli.vnstat_iface.as_deref(),
         cli.vnstat_cmd.as_deref(),
+        cli.net_quality,
         &cli.config,
     )?;
 
@@ -124,12 +128,11 @@ async fn main() -> Result<()> {
         None
     };
 
-    // 网络质量探测（cu/ct/cm；独立线程）
-    let probes = [
-        NetQualityProbe::new("cu", "cu.tz.cloudcpp.com:80"),
-        NetQualityProbe::new("ct", "ct.tz.cloudcpp.com:80"),
-        NetQualityProbe::new("cm", "cm.tz.cloudcpp.com:80"),
-    ];
+    // 网络质量探测（可选；默认关闭，不创建线程、不向 cu/ct/cm 发探测）
+    let probes = glow_collector::probe::net_quality_probes(cfg.net_quality);
+    if cfg.net_quality {
+        tracing::info!(targets = probes.len(), "network quality probes enabled (cu/ct/cm)");
+    }
     for p in &probes {
         p.start();
     }

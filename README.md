@@ -96,6 +96,20 @@ vnstat_cache_secs = 60 # vnStat 自身分钟级更新，避免每 tick fork
 验证：`vnstat --json m | head` 能输出 JSON；页面卡片显示“月流量”（**不带月份标签**，计量周期由主机 vnstat 配置/`MonthRotate` 决定，不一定是自然月；同时保留“累计流量（自开机）”），
 `GET /api/v1/status` 的 `servers[].vnstat` 可见；未安装/权限不足时只打一次 warn，不影响常规上报。
 
+## 网络质量探测（可选）
+
+默认关闭：采集器不会创建探测线程，也不会向 `cu/ct/cm` 三个目标发起任何连接。
+需要时通过配置或 CLI 显式开启：
+
+```toml
+# client.toml
+net_quality = true
+```
+
+或 `--net-quality`。开启后后台线程周期性 TCP 握手三个目标
+（`cu/ct/cm.tz.cloudcpp.com:80`），结果随上报写入 `net_quality`，`/api/v1/status` 的
+`servers[].net_quality` 可见；关闭时上报的 `net_quality` 为空，前端不显示该段。
+
 ## 构建与测试
 
 ```bash

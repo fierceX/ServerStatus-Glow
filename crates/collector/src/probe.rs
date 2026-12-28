@@ -91,6 +91,23 @@ impl NetQualityProbe {
     }
 }
 
+pub const NET_QUALITY_TARGETS: [(&str, &str); 3] = [
+    ("cu", "cu.tz.cloudcpp.com:80"),
+    ("ct", "ct.tz.cloudcpp.com:80"),
+    ("cm", "cm.tz.cloudcpp.com:80"),
+];
+
+/// 按开关创建网络质量探测；关闭时不创建对象、不启动线程、不发起任何外连。
+pub fn net_quality_probes(enabled: bool) -> Vec<NetQualityProbe> {
+    if !enabled {
+        return Vec::new();
+    }
+    NET_QUALITY_TARGETS
+        .iter()
+        .map(|(carrier, target)| NetQualityProbe::new(carrier, *target))
+        .collect()
+}
+
 /// 在线探测：按配置检查 IPv4/IPv6；返回 (online4, online6)。
 pub struct OnlineProbe {
     pub enabled: u8, // 0=auto,1=v4,2=v6,3=both
@@ -140,4 +157,18 @@ pub fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_quality_probes_are_opt_in() {
+        assert!(net_quality_probes(false).is_empty());
+        let enabled = net_quality_probes(true);
+        assert_eq!(enabled.len(), 3);
+        let carriers: Vec<_> = enabled.iter().map(|p| p.carrier).collect();
+        assert_eq!(carriers, vec!["cu", "ct", "cm"]);
+    }
 }

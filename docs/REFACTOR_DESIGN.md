@@ -1061,6 +1061,7 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 - minijinja 模板：保留（通知、状态页文案），删除 rhai。
 - TLS / mTLS：保留，直接定义新配置 `http_tls`（`off/tls/mtls`），不沿用旧 `grpc_tls` 名称或映射。
 - vnstat 月度流量：**已实现（M5 后补）**：客户端 `vnstat` 模式（JSON 优先/文本回退，Linux/FreeBSD/macOS 路径探测），服务端 `vnstat_monthly` 为月流量唯一事实源，不参与 raw/agg 的 MAX/SUM 派生。
+- 网络质量探测（cu/ct/cm）：**可选，默认关闭**；客户端 `net_quality = true` 或 `--net-quality` 开启，关闭时不启动探测线程、不产生外连。
 - hosts_group 动态注册：保留；从内存改为 DB 持久化。
 - `/detail`、`/map`、`/json/*`、`/i` 旧 URL 一律不存在（不重定向）；信息由新 SPA 路由 `/hosts`、`/status`、`/admin` 承载。
 

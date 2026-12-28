@@ -1,5 +1,5 @@
 //! 采集（设计 §10）：Collector trait + 平台实现（sysinfo 跨平台 + /proc|netstat TUPD），
-//! 网络质量探测（cu/ct/cm）、可注册的插件采集器（PluginCollector）、
+//! 网络质量探测（cu/ct/cm，可选）、可注册的插件采集器（PluginCollector）、
 //! 传输（HTTP application/x-protobuf + HMAC、严格单在途、退避+jitter）。
 
 pub mod config;
@@ -12,7 +12,7 @@ pub mod vnstat;
 
 pub use config::ClientConfig;
 pub use platform::{Collector, SysSample};
-pub use probe::{NetQualityProbe, OnlineProbe};
+pub use probe::{net_quality_probes, NetQualityProbe, OnlineProbe};
 pub use transport::Transport;
 pub use vnstat::{VnstatMonth, VnstatSampler};
 

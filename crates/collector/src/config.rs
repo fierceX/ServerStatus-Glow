@@ -32,6 +32,9 @@ pub struct ClientConfig {
     /// vnStat 月流量模式（默认关闭）。开启后上报 `vnstat_month_*`；
     /// `network_in/out` 仍是“自开机累计”，二者语义不同。
     pub vnstat: bool,
+    /// 网络质量探测（默认关闭）。开启后周期性向 cu/ct/cm 三个目标发 TCP 握手；
+    /// 关闭时不上报 `net_quality`，不会发起任何探测外连。
+    pub net_quality: bool,
     /// vnStat 可执行文件（空 = 自动探测：PATH → 平台默认路径）
     pub vnstat_cmd: String,
     /// 只统计指定接口（空 = 同一目标月份的所有接口求和）
@@ -59,6 +62,7 @@ impl Default for ClientConfig {
             register_code: None,
             register_addr: None,
             vnstat: false,
+            net_quality: false,
             vnstat_cmd: String::new(),
             vnstat_iface: String::new(),
             vnstat_cache_secs: 60,
@@ -98,6 +102,7 @@ impl ClientConfig {
         vnstat: bool,
         vnstat_iface: Option<&str>,
         vnstat_cmd: Option<&str>,
+        net_quality: bool,
         config_path: &Path,
     ) -> Result<()> {
         if let Some(a) = addr {
@@ -135,6 +140,9 @@ impl ClientConfig {
         if let Some(v) = vnstat_cmd {
             self.vnstat_cmd = v.to_string();
         }
+        if net_quality {
+            self.net_quality = true;
+        }
         if (self.host_id.is_empty() || self.key_id.is_empty() || self.secret.is_empty())
             && register_code.is_none()
             && self.register_code.is_none()
@@ -163,5 +171,18 @@ impl ClientConfig {
             .join("client_state");
         let stem = config_path.file_stem().and_then(|s| s.to_str()).unwrap_or("client");
         dir.join(format!("{host_id}_{stem}.state"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn net_quality_defaults_off_and_can_be_enabled() {
+        let cfg = ClientConfig::default();
+        assert!(!cfg.net_quality);
+        let parsed: ClientConfig = toml::from_str("net_quality = true").unwrap();
+        assert!(parsed.net_quality);
     }
 }
