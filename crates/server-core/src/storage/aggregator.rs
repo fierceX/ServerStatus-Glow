@@ -283,7 +283,9 @@ fn compute_from_raw(conn: &rusqlite::Connection, host_id: i64, bucket_ts: i64, g
         "SELECT COUNT(*), AVG(cpu), MAX(cpu), AVG(memory_used), MAX(memory_used),
                 AVG(network_rx), MAX(network_rx), AVG(network_tx), MAX(network_tx),
                 MIN(network_in), MAX(network_in), MIN(network_out), MAX(network_out),
-                AVG(CASE WHEN online4=1 OR online6=1 THEN 1.0 ELSE 0.0 END)
+                -- 在线率按“有上报即在线”计（缺失 bucket 不写入，由 uptime 分母计入不可用）；
+                -- online4/online6 仅表示 IPv4/IPv6 连通性，不作为主机可用性口径
+                1.0
          FROM stats_raw WHERE host_id=?1 AND ts>=?2 AND ts<?3",
     )?;
     let (

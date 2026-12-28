@@ -690,8 +690,8 @@ impl QueryService for SqlQueryService {
                 let Some(host_id) = host_id else {
                     return Err(ServiceError::NotFound(format!("host {}", q.host)));
                 };
-                // online4/online6 均为 NULL 的上报在 1m 聚合中按 0.0 计入（视为不可用）；
-                // 缺失 bucket 同样计入不可用：分母 = 窗口内应有点数。
+                // 在线率按上报覆盖计：有 1m 聚合 bucket 视为在线（命中即 1.0），
+                // 缺失 bucket 计入不可用：分母 = 窗口内应有点数。
                 let up_sum: f64 = conn.query_row(
                     "SELECT COALESCE(SUM(online_ratio), 0) FROM agg_stats \
                      WHERE host_id=?1 AND granularity=?2 AND bucket_ts>=?3 AND bucket_ts<?4",

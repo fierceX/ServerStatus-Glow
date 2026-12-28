@@ -417,3 +417,29 @@ async fn aggregator_minute_skips_raw_gap_larger_than_batch() {
     assert_eq!(agg.run(Granularity::Minute).await.unwrap(), 0);
     handle.abort();
 }
+
+/// 在线率按“有上报即在线”计：online4/online6 仅表示 IPv4/IPv6 连通性，
+/// 不能因为探测目标（Google）不可达让可正常上报的主机可用率为 0。
+#[tokio::test]
+async fn aggregator_online_ratio_uses_report_presence() {
+    let store = SqliteStore::open_ephemeral().unwrap();
+    let writer = store.open_writer().unwrap();
+    let (q, handle) = WriteQueue::spawn(writer, 256, 256);
+
+    insert_raw_rows_with_seq(&q, "h1", true, &[(0, 1, 10.0)]).await;
+    q.submit_high_ack(|conn| {
+        conn.execute("UPDATE stats_raw SET online4=0, online6=0", [])?;
+        Ok(Ack::Ok)
+    })
+    .await
+    .unwrap();
+
+    let now: NowFn = Arc::new(|| 120);
+    let agg = Aggregator::new(store.clone(), q.clone(), now, 1000, 0);
+    assert_eq!(agg.run(Granularity::Minute).await.unwrap(), 1);
+    let conn = store.read().unwrap();
+    let row = read_agg(&q, &conn, "h1", 60, 0).expect("minute bucket exists");
+    assert_eq!(row.4, Some(1.0), "有上报的 bucket 在线率应为 1.0");
+    drop(conn);
+    handle.abort();
+}
