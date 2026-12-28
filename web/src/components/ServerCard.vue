@@ -148,7 +148,7 @@
       </Bandage>
     </div>
     <div v-if="server.network_in !== null && server.network_in !== undefined && !compactMode" class="flex items-center gap-2">
-      <span title="自系统启动以来的累计计数（非月流量）">累计流量</span>
+      <span title="自系统启动以来的累计计数（非当月流量）">累计流量（自开机）</span>
       <Bandage class="flex items-center">
         <IconDownload class="w-4 h-4" />{{ formatBytes(server.network_in ?? 0, 1) }}
       </Bandage>
