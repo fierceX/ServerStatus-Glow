@@ -163,3 +163,228 @@ async fn aggregator_gap_detected_from_committed() {
     drop(conn);
     handle.abort();
 }
+
+/// 聚合必须保留真实的 MAX 口径：net_quality.latency_max 与 custom.max_value 不得写成 avg。
+#[tokio::test]
+async fn aggregator_preserves_net_quality_and_custom_max() {
+    let store = SqliteStore::open_ephemeral().unwrap();
+    {
+        let conn = store.open_writer().unwrap();
+        conn.execute(
+            "INSERT INTO hosts(id,name,alias,group_id,meta_json,created_at,updated_at)
+             VALUES(1,'h1','','','{}',0,0)",
+            [],
+        )
+        .unwrap();
+        for (i, (lat, loss, val)) in [(10.0, 0.0, 1.0), (20.0, 10.0, 2.0), (60.0, 20.0, 9.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let ts = 10 + (i as i64) * 10;
+            conn.execute(
+                "INSERT INTO stats_raw(host_id, ts, seq, cpu, online4) VALUES(1, ?1, ?2, 1.0, 1)",
+                rusqlite::params![ts, i as i64 + 1],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO net_quality(host_id, ts, carrier, latency_ms, loss_rate)
+                 VALUES(1, ?1, 'cu', ?2, ?3)",
+                rusqlite::params![ts, lat, loss],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO custom_metrics_raw(host_id, ts, key, value) VALUES(1, ?1, 'temp', ?2)",
+                rusqlite::params![ts, val],
+            )
+            .unwrap();
+        }
+    }
+    let writer = store.open_writer().unwrap();
+    let (q, handle) = WriteQueue::spawn(writer, 64, 64);
+    let now: NowFn = Arc::new(|| 100);
+    let agg = Aggregator::new(store.clone(), q.clone(), now, 1000, 0);
+    assert_eq!(agg.run(Granularity::Minute).await.unwrap(), 1);
+
+    let conn = store.read().unwrap();
+    let (lat_avg, lat_max, loss_avg): (Option<f64>, Option<f64>, Option<f64>) = conn
+        .query_row(
+            "SELECT latency_avg, latency_max, loss_avg FROM agg_net_quality
+             WHERE host_id=1 AND granularity=60 AND bucket_ts=0 AND carrier='cu'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!((lat_avg.unwrap() - 30.0).abs() < 1e-6, "latency_avg={lat_avg:?}");
+    assert!(
+        (lat_max.unwrap() - 60.0).abs() < 1e-6,
+        "latency_max must be MAX=60, got {lat_max:?}"
+    );
+    assert!((loss_avg.unwrap() - 10.0).abs() < 1e-6, "loss_avg={loss_avg:?}");
+
+    let (avg_v, max_v): (Option<f64>, Option<f64>) = conn
+        .query_row(
+            "SELECT avg_value, max_value FROM agg_custom_metrics
+             WHERE host_id=1 AND granularity=60 AND bucket_ts=0 AND key='temp'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert!((avg_v.unwrap() - 4.0).abs() < 1e-6, "avg_value={avg_v:?}");
+    assert!(
+        (max_v.unwrap() - 9.0).abs() < 1e-6,
+        "max_value must be MAX=9, got {max_v:?}"
+    );
+    drop(conn);
+    handle.abort();
+}
+
+async fn insert_raw_rows_with_seq(q: &WriteQueue, host: &str, create_host: bool, rows: &[(i64, i64, f64)]) {
+    let host = host.to_string();
+    let rows = rows.to_vec();
+    q.submit_high_ack(move |conn| {
+        let tx = conn.transaction()?;
+        if create_host {
+            tx.execute(
+                "INSERT INTO hosts(name, alias, group_id, meta_json, created_at, updated_at)
+                 VALUES(?1, '', '', '{}', 0, 0) ON CONFLICT(name) DO NOTHING",
+                [host.as_str()],
+            )?;
+        }
+        let host_id: i64 = tx.query_row("SELECT id FROM hosts WHERE name=?1", [host.as_str()], |r| r.get(0))?;
+        for (ts, seq, cpu) in &rows {
+            tx.execute(
+                "INSERT INTO stats_raw(host_id, ts, seq, cpu, memory_used, online4)
+                 VALUES(?1, ?2, ?3, ?4, 512, 1)",
+                rusqlite::params![host_id, ts, seq, cpu],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Ack::Ok)
+    })
+    .await
+    .unwrap();
+}
+
+/// P2-2：尾部窗口内被跳过的缺口应可重试；迟到数据重聚合；幂等跳过未变化 bucket。
+#[tokio::test]
+async fn aggregator_retries_gap_and_reaggregates_late_data() {
+    let store = SqliteStore::open_ephemeral().unwrap();
+    let writer = store.open_writer().unwrap();
+    let (q, handle) = WriteQueue::spawn(writer, 256, 256);
+
+    // 0..540s 每分钟一条，故意缺 240s（使 5m bucket 0 上游不足）
+    let mut rows: Vec<(i64, i64, f64)> = Vec::new();
+    for i in 0..10_i64 {
+        let ts = i * 60;
+        if ts == 240 {
+            continue;
+        }
+        rows.push((ts, ts + 1, 50.0));
+    }
+    insert_raw_rows_with_seq(&q, "h1", true, &rows).await;
+
+    let now: NowFn = Arc::new(|| 1200);
+    let agg = Aggregator::new(store.clone(), q.clone(), now, 1000, 0);
+    loop {
+        if agg.run(Granularity::Minute).await.unwrap() == 0 {
+            break;
+        }
+    }
+    let conn = store.read().unwrap();
+    assert!(
+        read_agg(&q, &conn, "h1", 60, 240).is_none(),
+        "minute bucket 240 missing before late data"
+    );
+    drop(conn);
+
+    // 5m 首次：bucket 0 跳过，bucket 300 写入
+    let n = agg.run(Granularity::FiveMin).await.unwrap();
+    assert_eq!(n, 1, "only 5m bucket 300 written first pass");
+    let conn = store.read().unwrap();
+    assert!(read_agg(&q, &conn, "h1", 300, 0).is_none(), "5m bucket 0 gapped");
+    assert!(read_agg(&q, &conn, "h1", 300, 300).is_some(), "5m bucket 300 written");
+    drop(conn);
+
+    // 迟到数据：补齐 240s，并在 minute bucket 540 内追加一条新样本
+    insert_raw_rows_with_seq(&q, "h1", false, &[(240, 9999, 99.0), (575, 10000, 100.0)]).await;
+    let minute_written = agg.run(Granularity::Minute).await.unwrap();
+    assert!(
+        minute_written >= 2,
+        "tail window re-aggregated minutes: {minute_written}"
+    );
+    let conn = store.read().unwrap();
+    assert!(read_agg(&q, &conn, "h1", 60, 240).is_some(), "late minute 240 written");
+    let cpu540 = read_agg(&q, &conn, "h1", 60, 540).unwrap().0.unwrap();
+    assert!(cpu540 > 50.0, "late raw data changed minute 540 avg: {cpu540}");
+    drop(conn);
+
+    // 5m 重试窗口内重新计算缺口 bucket 0；bucket 300 因 minute 540 迟到数据变化也重写
+    let n = agg.run(Granularity::FiveMin).await.unwrap();
+    assert_eq!(n, 2, "gapped 5m bucket 0 retried and changed bucket 300 rewritten");
+    let conn = store.read().unwrap();
+    let b0 = read_agg(&q, &conn, "h1", 300, 0).expect("5m bucket 0 now exists");
+    assert!((b0.0.unwrap() - 50.0).abs() < 10.0, "cpu_avg={:?}", b0.0);
+    drop(conn);
+    // 内容未变化时不重复写（幂等）
+    assert_eq!(agg.run(Granularity::FiveMin).await.unwrap(), 0);
+    handle.abort();
+}
+
+/// P2-2：5m+ 聚合的磁盘数据必须来自上级 agg_disk_stats，而非回读 raw。
+#[tokio::test]
+async fn aggregator_reads_disks_from_upper_agg() {
+    let store = SqliteStore::open_ephemeral().unwrap();
+    let writer = store.open_writer().unwrap();
+    let (q, handle) = WriteQueue::spawn(writer, 256, 256);
+    let rows: Vec<(i64, i64, f64)> = (0..5).map(|i| (i * 60, i + 1, 10.0)).collect();
+    insert_raw_rows_with_seq(&q, "h1", true, &rows).await;
+    {
+        let host = "h1";
+        q.submit_high_ack(move |conn| {
+            let tx = conn.transaction()?;
+            let host_id: i64 = tx.query_row("SELECT id FROM hosts WHERE name=?1", [host], |r| r.get(0))?;
+            for i in 0..5_i64 {
+                tx.execute(
+                    "INSERT INTO disk_snapshots(host_id, ts, mount, fs, total, used, free)
+                     VALUES(?1, ?2, '/', 'ext4', 100, 40, 60)",
+                    rusqlite::params![host_id, i * 60],
+                )?;
+            }
+            tx.commit()?;
+            Ok(Ack::Ok)
+        })
+        .await
+        .unwrap();
+    }
+    let now: NowFn = Arc::new(|| 1800);
+    let agg = Aggregator::new(store.clone(), q.clone(), now, 1000, 0);
+    loop {
+        if agg.run(Granularity::Minute).await.unwrap() == 0 {
+            break;
+        }
+    }
+    {
+        let conn = store.open_writer().unwrap();
+        conn.execute(
+            "UPDATE agg_disk_stats SET used_avg=77 WHERE granularity=60 AND mount='/' AND bucket_ts<300",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM disk_snapshots", []).unwrap();
+    }
+    let n = agg.run(Granularity::FiveMin).await.unwrap();
+    assert_eq!(n, 1);
+    let conn = store.read().unwrap();
+    let (total, used): (Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT total_avg, used_avg FROM agg_disk_stats
+             WHERE granularity=300 AND bucket_ts=0 AND mount='/'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(total, Some(100));
+    assert_eq!(used, Some(77), "5m disk must come from minute agg_disk_stats");
+    drop(conn);
+    handle.abort();
+}

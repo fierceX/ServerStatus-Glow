@@ -88,4 +88,7 @@ message ReportRequest {
   string vnstat_month = 29;      // "YYYY-MM"（vnstat 的月份标识）
   string vnstat_iface = 30;      // 汇总的接口（"all" 或多接口逗号分隔；单接口时为接口名）
   uint64 vnstat_collected_at = 31; // 本次取值时间（UTC 秒）
+  // 显式序号重同步（带签名，body 哈希入 HMAC）：客户端状态丢失/重置或 key 轮换后首报置 true，
+  // 服务端仅允许向前同步 seq_last（不回退），并在响应头 X-Seq-Last 返回期望的已用最大序号。
+  bool seq_reset = 32;
 }

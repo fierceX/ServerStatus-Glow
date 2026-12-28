@@ -44,6 +44,11 @@ impl Health {
     pub fn agg_fresh(&self, now: i64, max_age_secs: i64) -> bool {
         self.last_agg_ok().is_none_or(|ts| now - ts <= max_age_secs)
     }
+
+    /// 清理心跳是否新鲜（`None` = 尚未运行，视为未知/不判失败）。
+    pub fn cleanup_fresh(&self, now: i64, max_age_secs: i64) -> bool {
+        self.last_cleanup_ok().is_none_or(|ts| now - ts <= max_age_secs)
+    }
 }
 
 fn non_zero(v: i64) -> Option<i64> {

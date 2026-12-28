@@ -21,9 +21,17 @@ pub struct IngestHeaders {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngestOutcome {
     /// 新样本已提交（seq_last 已推进，同一事务）
-    Accepted,
-    /// seq <= seq_last：幂等确认（不写库）
-    Replayed,
+    Accepted { seq_last: u64 },
+    /// seq <= seq_last：幂等确认（不写库）；响应头 X-Seq-Last 告知服务端已用最大序号
+    Replayed { seq_last: u64 },
+}
+
+impl IngestOutcome {
+    pub fn seq_last(&self) -> u64 {
+        match self {
+            IngestOutcome::Accepted { seq_last } | IngestOutcome::Replayed { seq_last } => *seq_last,
+        }
+    }
 }
 
 pub struct IngestService {
@@ -77,25 +85,43 @@ impl IngestService {
             return Err(ServiceError::Unauthorized("hmac signature mismatch".into()));
         }
 
-        // 5) 初始序号判定（Replay 提前 ack，不投队列）
-        if check_seq(h.seq, seq_last) == SeqVerdict::Replay {
-            return Ok(IngestOutcome::Replayed);
+        // 5) 初始序号判定（Replay 提前 ack，不投队列；显式 reset 需进事务同步 seq_last）
+        let verdict = check_seq(h.seq, seq_last);
+        if verdict == SeqVerdict::Replay && !sample.seq_reset {
+            return Ok(IngestOutcome::Replayed { seq_last });
         }
 
         // 6) 单事务提交（短事务；seq_last 推进 + 数据插入同一事务）
         let host_id = sample.host_id.clone();
         let key_id = sample.key_id.clone();
         let sample2 = sample.clone();
+        let reset = sample.seq_reset;
         let ack = self
             .queue
-            .submit_high_ack(move |conn| ingest_tx(conn, &sample2, &host_id, &key_id, cred_id, seq_last))
+            .submit_high_ack(move |conn| ingest_tx(conn, &sample2, &host_id, &key_id, cred_id, reset))
             .await?;
         match ack {
-            Ack::Ingest(IngestVerdict::Accept) => Ok(IngestOutcome::Accepted),
-            Ack::Ingest(IngestVerdict::Replay) => Ok(IngestOutcome::Replayed),
+            Ack::Ingest(IngestVerdict::Accept) => Ok(IngestOutcome::Accepted { seq_last: sample.seq }),
+            Ack::Ingest(IngestVerdict::Replay) => {
+                // 重放/碰撞路径可能在事务内向前同步了 seq_last，回读真实值返回给客户端
+                let seq_last = self.read_seq_last(cred_id).await?;
+                Ok(IngestOutcome::Replayed { seq_last })
+            }
             Ack::Ingest(IngestVerdict::Gap) => Err(ServiceError::invalid("sequence gap: resend from seq_last+1")),
             Ack::Ok => Err(ServiceError::internal("unexpected ack")),
         }
+    }
+
+    async fn read_seq_last(&self, cred_id: i64) -> Result<u64> {
+        let conn = self.store.read()?;
+        tokio::task::spawn_blocking(move || {
+            conn.query_row("SELECT seq_last FROM host_credentials WHERE id=?1", [cred_id], |r| {
+                Ok::<_, rusqlite::Error>(r.get::<_, i64>(0)? as u64)
+            })
+            .map_err(ServiceError::Db)
+        })
+        .await
+        .map_err(|e| ServiceError::internal(format!("seq_last read panic: {e}")))?
     }
 
     async fn lookup_credential(&self, host_name: &str, key_id: &str, now: i64) -> Result<(i64, u64)> {
@@ -130,27 +156,51 @@ fn ingest_tx(
     host_name: &str,
     _key_id: &str,
     cred_id: i64,
-    seq_last: u64,
+    seq_reset: bool,
 ) -> Result<Ack> {
     let tx = conn.transaction()?;
 
     // 事务内重查 seq_last（单 writer 串行，实际不会变化；防御性检查）
-    let cur: u64 = tx.query_row("SELECT seq_last FROM host_credentials WHERE id=?1", [cred_id], |r| {
+    let mut cur: u64 = tx.query_row("SELECT seq_last FROM host_credentials WHERE id=?1", [cred_id], |r| {
         Ok::<_, rusqlite::Error>(r.get::<_, i64>(0)? as u64)
     })?;
     let verdict = check_seq(sample.seq, cur);
-    let (verdict, cur) = match verdict {
-        SeqVerdict::Accept => (IngestVerdict::Accept, cur),
+    match verdict {
+        SeqVerdict::Accept => {}
         SeqVerdict::Replay => {
+            // 显式带签名的重同步：仅向前把本凭证 seq_last 同步到主机已用最大 seq（绝不回退）
+            if seq_reset {
+                let host_id: i64 = tx.query_row("SELECT id FROM hosts WHERE name=?1", [host_name], |r| r.get(0))?;
+                let host_max: i64 = tx.query_row(
+                    "SELECT COALESCE(MAX(seq), 0) FROM stats_raw WHERE host_id=?1",
+                    [host_id],
+                    |r| r.get(0),
+                )?;
+                let target = cur.max(host_max as u64);
+                if target > cur {
+                    tx.execute(
+                        "UPDATE host_credentials SET seq_last=?1 WHERE id=?2",
+                        rusqlite::params![target as i64, cred_id],
+                    )?;
+                }
+            }
             tx.commit()?;
             return Ok(Ack::Ingest(IngestVerdict::Replay));
         }
         SeqVerdict::Gap => {
-            tx.commit()?;
-            return Ok(Ack::Ingest(IngestVerdict::Gap));
+            if seq_reset {
+                // 显式带签名的跳号/重同步：向前推进到 seq-1 并接受本样本（仅前跳，不回退）
+                cur = sample.seq - 1;
+                tx.execute(
+                    "UPDATE host_credentials SET seq_last=?1 WHERE id=?2",
+                    rusqlite::params![cur as i64, cred_id],
+                )?;
+            } else {
+                tx.commit()?;
+                return Ok(Ack::Ingest(IngestVerdict::Gap));
+            }
         }
-    };
-    let _ = seq_last;
+    }
 
     // host_id: name → hosts.id（FK 依赖）
     let host_id: i64 = tx.query_row("SELECT id FROM hosts WHERE name=?1", [host_name], |r| r.get(0))?;
@@ -278,7 +328,7 @@ fn ingest_tx(
         )?;
     }
 
-    // seq_last 推进（条件写：仅当未被并发推进——单 writer 下恒成立）
+    // 条件写：仅当未被并发推进——单 writer 下恒成立
     let updated = tx.execute(
         "UPDATE host_credentials SET seq_last=?1 WHERE id=?2 AND seq_last=?3",
         rusqlite::params![sample.seq as i64, cred_id, cur as i64],
@@ -289,5 +339,5 @@ fn ingest_tx(
     }
 
     tx.commit()?;
-    Ok(Ack::Ingest(verdict))
+    Ok(Ack::Ingest(IngestVerdict::Accept))
 }

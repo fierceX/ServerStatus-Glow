@@ -1095,16 +1095,18 @@ trait Reporter  { async fn send(&mut self, sample: Sample) -> Result<()>; }
 | M1 server-core | ✅ | 双队列 writer（high→low biased）、单 writer 短事务 + oneshot、只读连接池（`read_pool_size` 上限）、级联聚合（虚拟时钟 fixture） |
 | M2 collector + 注册 + API + SPA | ✅ | `scripts/smoke.sh`、`scripts/e2e.sh`（CI 内）；注册码 v2 落库（重启不复活）+ 按 IP 限速 |
 | M2 收口 | ✅ | `/api/v1/alerts`·`/incidents` 默认查询 200；`--dev-insecure` 显式 `dev-insecure-pass`；Docker 端口统一 8080 + `.dockerignore`；清理按 1000 行/批；聚合心跳供 `/healthz` |
-| 契约 | ✅ | `glow-server --openapi` → `openapi.json` → `web/src/api/generated.d.ts`；CI diff 门禁 |
-| M3 告警引擎 / Incident / outbox | ✅（通知渠道除外） | 规则 CRUD+dry-run；`pending/firing/recovered` 状态机（重启恢复）；冷却/flapping/silence/maintenance；NodeDown/NodeUp Incident；outbox 幂等/指数退避/notification_log；`d2` 决定本期不接渠道适配器；`glow-server-core/tests/alert_engine.rs`、`scripts/e2e.sh` |
-| Schema 迁移 | v1→v2→v3 | v2 注册码落库；**v3 修复 `alert_transitions` 的 `WITHOUT ROWID + INTEGER PRIMARY KEY` 不自增缺陷**（M3 实测发现） |
-| M4 管理 CRUD / 探测 / 审计 | ✅（后端） | hosts/rules/silences/maintenance/users/API key CRUD；argon2 登录 + 角色（viewer 只读）；`audit_log` 记录全部 admin 写；探测 runner（tcp/http/dns/ssl 握手，证书到期解析待补） |
-| M5 metrics/导出/备份/TLS | ✅ | `/metrics` 文本；export 4 种 kind；VACUUM INTO 每日备份；TLS off/tls/mtls（本地自签证书验证通过） |
-| 前端管理页 / 高级前端 | ✅（P2 除外） | hash 路由 仪表盘/告警/状态页/管理；搜索+分组过滤；告警面板/事故时间线；主机详情抽屉；管理 CRUD；暗色模式；dataZoom；i18n/PWA 后置 |
+| 契约 | ✅ | `glow-server --openapi` → `openapi.json` → `web/src/api/generated.d.ts` → `web/src/api/types.ts` 派生；CI diff 门禁；新增 `/api/v1/admin/channels`、export `format` 校验 |
+| P0 正确性修复 | ✅ | CSV 导出 cursor 死循环修复（>limit 测试）；告警 cooldown 语义（恢复冷却内不重发/不写 outbox）；聚合 `latency_max`/`custom max_value` 真实 MAX；macOS 内存 KiB 统一；smoke 临时配置隔离 |
+| P1 告警与安全闭环 | ✅ | 内置 `log`/`webhook`（可选 HMAC-SHA256）渠道 + outbox 端到端；外部探测告警（`probe_ok`/`probe_latency_ms`/`probe_cert_days`，schema v5 `probe_alert_state`）；SSL 证书到期解析；登录按 IP 失败限速/恒定时间比较/TLS+反代真实 IP；`group_scope` 按 host 分组过滤；默认配置/compose 泄露面收敛 |
+| P2 可靠性与数据质量 | ✅ | 协议 `seq_reset` 显式重置（兼容旧客户端）；聚合读上级 `agg_disk_stats` + 缺口 bucket 重试 + 迟到回溯；uptime 按 bucket 对齐/排除未完成 bucket/MTTR 仅已关闭事故；collector 401 退避指引与 async sleep 清理；历史多主机 cursor/updated 修正；探测复用全局 client + 响应体限制 + 超时并发边界 |
+| P3 产品化与工程收尾 | ✅（i18n/PWA 除外） | `/metrics` 增加队列深度/写延迟直方图/429/outbox 积压/聚合滞后/清理心跳；`/healthz` DB 可写+清理心跳；管理面板规则编辑/启停/渠道勾选、主机/探测编辑；`/api/v1/admin/channels` 只读渠道列表；报表页（可用性/历史点/CSV 导出）；事故详情；`http.ts` 空响应修正 |
+| M3 告警引擎 / Incident / outbox | ✅ | 规则 CRUD+dry-run；`pending/firing/recovered` 状态机（重启恢复）；cooldown/flapping/silence/maintenance；NodeDown/NodeUp Incident；outbox 幂等/指数退避/notification_log；内置 `log`/`webhook` 渠道适配器；`glow-server-core/tests/alert_engine.rs`、`scripts/e2e.sh` |
+| Schema 迁移 | v1→v5 | v2 注册码落库；**v3 修复 `alert_transitions` 的 `WITHOUT ROWID + INTEGER PRIMARY KEY` 不自增缺陷**；v4 `vnstat_monthly`；v5 `probe_alert_state`/`probe_alert_transitions`（探测告警状态） |
+| M4 管理 CRUD / 探测 / 审计 | ✅（后端） | hosts/rules/silences/maintenance/users/API key CRUD；argon2 登录 + 角色（viewer + `group_scope` 分组过滤）；`audit_log` 记录全部 admin 写；探测 runner（tcp/http/dns/ssl 握手，SSL 证书到期 `cert_days_left` 解析）；探测/登录/注册限速、恒定时间口令、反代信任策略 |
+| M5 metrics/导出/备份/TLS | ✅ | `/metrics`（计数/队列/写延迟直方图/429/outbox 积压/聚合滞后/清理心跳）；`/healthz`（DB 可读+可写+聚合/清理心跳）；export 4 种 kind（仅 csv）；VACUUM INTO 每日备份；TLS off/tls/mtls（本地自签证书验证通过） |
+| 前端管理页 / 高级前端 | ✅（i18n/PWA 除外） | hash 路由 仪表盘/告警/状态页/报表/管理；搜索+分组过滤；告警面板/事故详情；主机详情抽屉；管理页规则编辑/启停/渠道勾选、主机/探测编辑、用户/静默/维护/审计；暗色模式；dataZoom；报表页；i18n/PWA 后置 |
 | vnStat 月流量（可选） | ✅ | 协议 v27-31；客户端 `crates/collector/src/vnstat.rs`（JSON/文本、多接口、缓存线程）；schema v4 `vnstat_monthly`；`servers[].vnstat`；`scripts/vnstat-e2e.sh` |
 | 交叉构建 | ✅ | `make cross`：x86_64-unknown-linux-musl（静态 ELF）+ x86_64-unknown-freebsd（FreeBSD 14 ELF）；FreeBSD 采集器改为 sysctl/getifaddrs/getfsstat 原生实现，去掉 sysinfo 依赖 |
 | ZFS 展示口径 | ✅ | FreeBSD/Linux 检测到 ZFS 时改用 `zpool list -Hp` 的**池级**容量，跳过数据集挂载点（`zpool` 不可用则告警一次并跳过数据集） |
 | OS 图标 | ✅ | `web/public/image/os/*.svg` 来自 `ServerStatus-Theme-Glow/public/image/os`；`labels.os` → `sys_info.os_name` 回退映射，仅图标 |
-| M6 glow-ai | 本期不做 | 需单独确认 |
-| M5 metrics / 导出 / TLS / 前端能力 | 待开始 | |
 | M6 glow-ai | 本期不做 | 设计 §9；需单独确认 |

@@ -53,24 +53,28 @@ impl AlertEngine {
 
         let store = self.store.clone();
         let window = self.cfg.flapping_window_secs;
-        let (rules, snap): (Vec<Rule>, store::Snapshot) = tokio::task::spawn_blocking(move || {
-            let conn = store.read()?;
-            let rules = store::list_rules(&conn, true)?;
-            let snap = store::load_snapshot(&conn, now, window)?;
-            Ok::<_, ServiceError>((rules, snap))
-        })
-        .await
-        .map_err(|e| ServiceError::internal(format!("alert read panic: {e}")))??;
+        let (rules, snap, probes): (Vec<Rule>, store::Snapshot, Vec<ProbeView>) =
+            tokio::task::spawn_blocking(move || {
+                let conn = store.read()?;
+                let rules = store::list_rules(&conn, true)?;
+                let snap = store::load_snapshot(&conn, now, window)?;
+                let probes = store::load_probes(&conn)?;
+                Ok::<_, ServiceError>((rules, snap, probes))
+            })
+            .await
+            .map_err(|e| ServiceError::internal(format!("alert read panic: {e}")))??;
 
         let ctx = TickCtx {
             now,
             offline_secs: self.cfg.offline_secs,
-            cooldown_secs: self.cfg.cooldown_secs,
             flapping_threshold: self.cfg.flapping_threshold,
             rules: &rules,
             hosts: &hosts,
             states: &snap.states,
             transitions: &snap.transitions,
+            probes: &probes,
+            probe_states: &snap.probe_states,
+            probe_transitions: &snap.probe_transitions,
             open_alert_hosts: &snap.open_alert_hosts,
             open_down_hosts: &snap.open_down_hosts,
             silences: &snap.silences,

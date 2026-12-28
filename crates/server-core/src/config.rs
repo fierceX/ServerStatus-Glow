@@ -4,7 +4,7 @@
 
 use crate::error::{Result, ServiceError};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const DEV_PASS: &str = "dev-insecure-pass";
@@ -29,6 +29,8 @@ pub struct ConfigFile {
     pub jwt_secret: String,
     /// /internal/* 服务凭证（glow-ai 侧），可为空（禁用内部 API）
     pub internal_token: String,
+    /// 受信反向代理 IP/CIDR 列表；仅当直连 peer 命中时信任 X-Forwarded-For
+    pub trusted_proxies: Vec<String>,
     /// 一次性注册码（consumed on use）
     pub registration_codes: Vec<String>,
     /// 凭证密钥派生 master key（secrets.toml 或 env 提供）
@@ -74,6 +76,25 @@ pub struct AggregationConfig {
     pub max_lookback_secs: u64,
 }
 
+/// 通知渠道配置（`[alerts.channels.<name>]`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelConfig {
+    /// `webhook` | `log`
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub url: String,
+    /// 可选：webhook 请求体 HMAC-SHA256 密钥
+    #[serde(default)]
+    pub secret: String,
+    #[serde(default = "default_channel_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+fn default_channel_timeout_ms() -> u64 {
+    5000
+}
+
 /// 告警引擎（设计 §3.2）：
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +110,8 @@ pub struct AlertsConfig {
     /// outbox 每轮最多消费行数与最大尝试次数
     pub outbox_batch: usize,
     pub outbox_max_attempts: i64,
+    /// 通知渠道（名称 → 配置）；空 = 告警只落库不发送
+    pub channels: BTreeMap<String, ChannelConfig>,
 }
 
 impl Default for AlertsConfig {
@@ -101,6 +124,7 @@ impl Default for AlertsConfig {
             flapping_threshold: 6,
             outbox_batch: 20,
             outbox_max_attempts: 5,
+            channels: BTreeMap::new(),
         }
     }
 }
@@ -118,6 +142,7 @@ impl Default for ConfigFile {
             admin_pass: String::new(),
             jwt_secret: String::new(),
             internal_token: String::new(),
+            trusted_proxies: vec![],
             registration_codes: vec![],
             master_key: String::new(),
             seed_hosts: vec![],
@@ -250,12 +275,28 @@ impl TypedConfig {
                 "set"
             }
         ));
+        r.push_str(&format!(
+            "trusted_proxies: {}\n",
+            if self.file.trusted_proxies.is_empty() {
+                "(none)".to_string()
+            } else {
+                self.file.trusted_proxies.join(",")
+            }
+        ));
         r.push_str(&format!("registration_codes: {}\n", self.file.registration_codes.len()));
         r.push_str(&format!("seed_hosts: {}\n", self.file.seed_hosts.len()));
         r.push_str(&format!("aggregation: enabled={}\n", self.file.aggregation.enabled));
         r.push_str(&format!(
             "alerts: enabled={} tick={}s\n",
             self.file.alerts.enabled, self.file.alerts.tick_secs
+        ));
+        r.push_str(&format!(
+            "alerts.channels: {}\n",
+            if self.file.alerts.channels.is_empty() {
+                "(none)".to_string()
+            } else {
+                self.file.alerts.channels.keys().cloned().collect::<Vec<_>>().join(",")
+            }
         ));
         r.push_str(&format!(
             "tls: {} cert={} key={}\n",
@@ -318,6 +359,35 @@ fn validate(cfg: &ConfigFile, dev_insecure: bool) -> Result<()> {
     if cfg.alerts.outbox_max_attempts < 1 {
         errs.push("alerts.outbox_max_attempts must be >= 1".into());
     }
+    for (name, ch) in &cfg.alerts.channels {
+        if name.trim().is_empty() {
+            errs.push("alerts.channels name must not be empty".into());
+            continue;
+        }
+        match ch.kind.as_str() {
+            "log" => {}
+            "webhook" => {
+                if !(ch.url.starts_with("http://") || ch.url.starts_with("https://")) {
+                    errs.push(format!(
+                        "alerts.channels.{name}: webhook url must start with http:// or https://"
+                    ));
+                }
+                if !(100..=60_000).contains(&ch.timeout_ms) {
+                    errs.push(format!("alerts.channels.{name}: timeout_ms must be in 100..=60000"));
+                }
+            }
+            other => errs.push(format!(
+                "alerts.channels.{name}: unsupported type {other} (webhook|log)"
+            )),
+        }
+    }
+    for entry in &cfg.trusted_proxies {
+        if !valid_trusted_proxy_entry(entry) {
+            errs.push(format!(
+                "trusted_proxies entry {entry:?} must be an IP or CIDR (e.g. 127.0.0.1 or 10.0.0.0/8)"
+            ));
+        }
+    }
     if !matches!(cfg.http_tls.as_str(), "off" | "tls" | "mtls") {
         errs.push("http_tls must be off|tls|mtls".into());
     }
@@ -373,6 +443,67 @@ struct SecretsFile {
     jwt_secret: String,
     #[serde(default)]
     master_key: String,
+}
+
+/// 校验单条受信代理解析项：IP 或 `IP/prefix`。
+pub fn valid_trusted_proxy_entry(entry: &str) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    let (addr_str, prefix) = match entry.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (entry, None),
+    };
+    let Ok(addr) = addr_str.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match prefix {
+        None => true,
+        Some(p) => p
+            .trim()
+            .parse::<u8>()
+            .map(|bits| bits <= if addr.is_ipv4() { 32 } else { 128 })
+            .unwrap_or(false),
+    }
+}
+
+/// 判断 IP 是否命中某条受信代理配置（IP 或 CIDR）；非法条目返回 false。
+pub fn ip_matches_trusted_entry(ip: std::net::IpAddr, entry: &str) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return false;
+    }
+    let (addr_str, prefix) = match entry.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (entry, None),
+    };
+    let Ok(net) = addr_str.trim().parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let same_family = ip.is_ipv4() == net.is_ipv4();
+    if !same_family {
+        return false;
+    }
+    let total: u32 = if ip.is_ipv4() { 32 } else { 128 };
+    let bits: u32 = match prefix {
+        Some(p) => match p.trim().parse::<u32>() {
+            Ok(b) if b <= total => b,
+            _ => return false,
+        },
+        None => total,
+    };
+    let to_u128 = |a: std::net::IpAddr| -> u128 {
+        match a {
+            std::net::IpAddr::V4(v4) => u32::from(v4) as u128,
+            std::net::IpAddr::V6(v6) => u128::from(v6),
+        }
+    };
+    if bits == 0 {
+        return true;
+    }
+    let shift = total - bits;
+    (to_u128(ip) >> shift) == (to_u128(net) >> shift)
 }
 
 fn apply_env(cfg: &mut ConfigFile) {
@@ -503,5 +634,68 @@ mod tests {
         let cfg = TypedConfig::load(&p, false).unwrap();
         std::env::remove_var("SSR_ADMIN_PASS");
         assert_eq!(cfg.file.admin_pass, "envpass");
+    }
+
+    #[test]
+    fn channels_parse_and_validate() {
+        let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
+        let ok_dir = dir.join("ok");
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        let ok = write_cfg(
+            &ok_dir,
+            "master_key=\"mk\"\nadmin_pass=\"x\"\njwt_secret=\"y\"\n\
+             [alerts.channels.log]\ntype=\"log\"\n\
+             [alerts.channels.hook]\ntype=\"webhook\"\nurl=\"https://example.com/hook\"\nsecret=\"s\"\n",
+        );
+        let cfg = TypedConfig::load(&ok, false).unwrap();
+        assert_eq!(cfg.file.alerts.channels.len(), 2);
+        assert_eq!(cfg.file.alerts.channels["hook"].kind, "webhook");
+        assert_eq!(cfg.file.alerts.channels["hook"].timeout_ms, 5000);
+
+        let bad_dir = dir.join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let bad = write_cfg(
+            &bad_dir,
+            "master_key=\"mk\"\nadmin_pass=\"x\"\njwt_secret=\"y\"\n\
+             [alerts.channels.hook]\ntype=\"webhook\"\nurl=\"ftp://example.com\"\n",
+        );
+        let err = TypedConfig::load(&bad, false).unwrap_err();
+        assert!(err.to_string().contains("webhook url must start with"), "{err}");
+    }
+
+    #[test]
+    fn trusted_proxy_entries_validate_and_match() {
+        use std::net::IpAddr;
+        assert!(valid_trusted_proxy_entry("127.0.0.1"));
+        assert!(valid_trusted_proxy_entry("10.0.0.0/8"));
+        assert!(valid_trusted_proxy_entry("::1"));
+        assert!(valid_trusted_proxy_entry("2001:db8::/32"));
+        assert!(!valid_trusted_proxy_entry("10.0.0.0/33"));
+        assert!(!valid_trusted_proxy_entry("not-an-ip"));
+        let ip: IpAddr = "10.1.2.3".parse().unwrap();
+        assert!(ip_matches_trusted_entry(ip, "10.0.0.0/8"));
+        assert!(!ip_matches_trusted_entry(ip, "10.0.0.0/16"));
+        assert!(ip_matches_trusted_entry(ip, "10.1.2.3"));
+        assert!(!ip_matches_trusted_entry(ip, "2001:db8::/32"));
+        assert!(ip_matches_trusted_entry(
+            "2001:db8::1".parse().unwrap(),
+            "2001:db8::/32"
+        ));
+
+        let dir = std::env::temp_dir().join(format!("glow-cfg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = write_cfg(
+            &dir,
+            "master_key=\"mk\"\nadmin_pass=\"x\"\njwt_secret=\"y\"\ntrusted_proxies=[\"127.0.0.1\",\"10.0.0.0/8\"]\n",
+        );
+        assert!(TypedConfig::load(&ok, false).is_ok());
+        let bad_dir = dir.join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let bad = write_cfg(
+            &bad_dir,
+            "master_key=\"mk\"\nadmin_pass=\"x\"\njwt_secret=\"y\"\ntrusted_proxies=[\"bad\"]\n",
+        );
+        let err = TypedConfig::load(&bad, false).unwrap_err();
+        assert!(err.to_string().contains("trusted_proxies"), "{err}");
     }
 }

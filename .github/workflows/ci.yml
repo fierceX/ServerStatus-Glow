@@ -46,13 +46,13 @@ jobs:
           echo "schema user_version=$V"
           # v1 初始 schema 本身是 1；迁移由 server 启动时执行（storage::check_migrate）
           test "$V" = "1"
-      - name: Migrations v2–v4 apply on top of v1
+      - name: Migrations v2–v5 apply on top of v1
         run: |
           set -eu
-          MIGRATIONS=".read schema/schema.sql .read schema/migrations/002_registration_codes.sql .read schema/migrations/003_alert_transitions_autoid.sql .read schema/migrations/004_vnstat_monthly.sql"
+          MIGRATIONS=".read schema/schema.sql .read schema/migrations/002_registration_codes.sql .read schema/migrations/003_alert_transitions_autoid.sql .read schema/migrations/004_vnstat_monthly.sql .read schema/migrations/005_probe_alert_state.sql"
           V=$(sqlite3 :memory: $MIGRATIONS "PRAGMA user_version;")
           echo "schema user_version after migrations=$V"
-          test "$V" = "4"
+          test "$V" = "5"
           FK=$(sqlite3 :memory: $MIGRATIONS "PRAGMA foreign_key_check;")
           test -z "$FK" || { echo "FK violations: $FK"; exit 1; }
           N=$(sqlite3 :memory: $MIGRATIONS "SELECT COUNT(*) FROM registration_codes; SELECT COUNT(*) FROM alert_transitions; SELECT COUNT(*) FROM vnstat_monthly;" | wc -l)

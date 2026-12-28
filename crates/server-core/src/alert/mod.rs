@@ -3,7 +3,7 @@
 //! 设计约束：
 //! - 状态机 `inactive → pending(condition_since) → firing(duration) → recovered`；
 //! - 阈值/持续/冷却/flapping/silence/maintenance 全部在纯函数里决策，DB 只做持久化；
-//! - 通知渠道未启用（D2）：告警/Incident 照常落库，`channels` 为空时不写 outbox。
+//! - 通知渠道由 server 注入的 `ChannelRegistry`（内置 log/webhook）交付；`channels` 为空时不写 outbox。
 
 pub mod engine;
 pub mod outbox;
@@ -146,6 +146,44 @@ impl HostView {
     }
 }
 
+/// 探测评估视图（取每个启用探测的最新结果）。
+#[derive(Debug, Clone, Default)]
+pub struct ProbeView {
+    pub id: String,
+    pub kind: String,
+    pub target: String,
+    pub ts: Option<i64>,
+    pub ok: Option<bool>,
+    pub latency_ms: Option<f64>,
+    /// SSL 探测解析出的证书剩余天数（仅 ssl 探测且解析成功时）
+    pub cert_days_left: Option<f64>,
+}
+
+pub fn is_probe_metric(metric: &str) -> bool {
+    matches!(metric, "probe_ok" | "probe_latency_ms" | "probe_cert_days")
+}
+
+pub fn probe_value(p: &ProbeView, metric: &str) -> Option<f64> {
+    match metric {
+        "probe_ok" => p.ok.map(|ok| if ok { 1.0 } else { 0.0 }),
+        "probe_latency_ms" => p.latency_ms,
+        "probe_cert_days" => p.cert_days_left,
+        _ => None,
+    }
+}
+
+/// 探测规则的 `host_scope`：`*`（全部启用探测）或 `probe:<id>`（逗号分隔为 OR）。
+pub fn probe_scope_matches(scope: &str, probe_id: &str) -> bool {
+    let scope = scope.trim();
+    if scope.is_empty() || scope == "*" {
+        return true;
+    }
+    scope.split(',').any(|part| {
+        let p = part.trim();
+        p == "*" || p.strip_prefix("probe:").is_some_and(|id| id.trim() == probe_id)
+    })
+}
+
 /// 静默/维护窗口（`scope` 语法见 `scope_covers`）。
 #[derive(Debug, Clone)]
 pub struct WindowScope {
@@ -193,6 +231,35 @@ pub enum Action {
         rule_id: i64,
         host_id: i64,
     },
+    /// 探测类规则（metric = probe_ok / probe_latency_ms）。
+    ProbePending {
+        rule_id: i64,
+        rule_name: String,
+        severity: String,
+        probe_id: String,
+        value: f64,
+        channels: Vec<String>,
+    },
+    ProbeFire {
+        rule_id: i64,
+        rule_name: String,
+        severity: String,
+        probe_id: String,
+        value: f64,
+        channels: Vec<String>,
+    },
+    ProbeRecover {
+        rule_id: i64,
+        rule_name: String,
+        severity: String,
+        probe_id: String,
+        value: f64,
+        channels: Vec<String>,
+    },
+    ProbeCancelPending {
+        rule_id: i64,
+        probe_id: String,
+    },
     Down {
         host_id: i64,
         host_name: String,
@@ -207,13 +274,16 @@ pub enum Action {
 pub struct TickCtx<'a> {
     pub now: i64,
     pub offline_secs: i64,
-    pub cooldown_secs: i64,
     pub flapping_threshold: i64,
     pub rules: &'a [Rule],
     pub hosts: &'a [HostView],
     pub states: &'a HashMap<(i64, i64), StateRow>,
     /// 滑动窗口内 (rule,host) 的转换次数
     pub transitions: &'a HashMap<(i64, i64), i64>,
+    /// 探测类规则状态：滑动窗口内 (rule,probe_id) 的转换次数
+    pub probes: &'a [ProbeView],
+    pub probe_states: &'a HashMap<(i64, String), StateRow>,
+    pub probe_transitions: &'a HashMap<(i64, String), i64>,
     pub open_alert_hosts: &'a HashSet<(i64, i64)>,
     pub open_down_hosts: &'a HashSet<i64>,
     pub silences: &'a [WindowScope],
@@ -250,7 +320,7 @@ pub fn evaluate(ctx: &TickCtx) -> Vec<Action> {
             });
         }
 
-        for rule in ctx.rules.iter().filter(|r| r.enabled) {
+        for rule in ctx.rules.iter().filter(|r| r.enabled && !is_probe_metric(&r.metric)) {
             if !scope_matches(&rule.host_scope, host) {
                 continue;
             }
@@ -264,7 +334,9 @@ pub fn evaluate(ctx: &TickCtx) -> Vec<Action> {
                 .iter()
                 .any(|w| w.active(ctx.now) && scope_covers(&w.scope, host, Some(rule), &host.group_id));
             let flapping = ctx.transitions.get(&(rule.id, host.id)).copied().unwrap_or(0) >= ctx.flapping_threshold;
-            let channels = if silenced || flapping {
+            // 冷却期（恢复后 cooldown_until 之前）：状态照常评估，但不再发送通知。
+            let cooling = state.cooldown_until.is_some_and(|until| ctx.now < until);
+            let channels = if silenced || flapping || cooling {
                 Vec::new()
             } else {
                 rule.channels.clone()
@@ -333,6 +405,96 @@ pub fn evaluate(ctx: &TickCtx) -> Vec<Action> {
             }
         }
     }
+
+    // 探测类规则：每个启用探测（有最新结果）分别评估，状态机与主机规则一致。
+    for rule in ctx.rules.iter().filter(|r| r.enabled && is_probe_metric(&r.metric)) {
+        for probe in ctx.probes {
+            if !probe_scope_matches(&rule.host_scope, &probe.id) {
+                continue;
+            }
+            let Some(value) = probe_value(probe, &rule.metric) else {
+                continue;
+            };
+            if ctx
+                .maintenance
+                .iter()
+                .any(|w| w.active(ctx.now) && scope_covers_probe(&w.scope, probe, Some(rule)))
+            {
+                continue;
+            }
+            let satisfied = compare(value, &rule.op, rule.threshold).unwrap_or(false);
+            let key = (rule.id, probe.id.clone());
+            let state = ctx.probe_states.get(&key).cloned().unwrap_or_default();
+            let silenced = ctx
+                .silences
+                .iter()
+                .any(|w| w.active(ctx.now) && scope_covers_probe(&w.scope, probe, Some(rule)));
+            let flapping = ctx.probe_transitions.get(&key).copied().unwrap_or(0) >= ctx.flapping_threshold;
+            let cooling = state.cooldown_until.is_some_and(|until| ctx.now < until);
+            let channels = if silenced || flapping || cooling {
+                Vec::new()
+            } else {
+                rule.channels.clone()
+            };
+            match state.phase {
+                Phase::Inactive => {
+                    if satisfied {
+                        if rule.duration_secs <= 0 {
+                            out.push(Action::ProbeFire {
+                                rule_id: rule.id,
+                                rule_name: rule.name.clone(),
+                                severity: rule.severity.clone(),
+                                probe_id: probe.id.clone(),
+                                value,
+                                channels,
+                            });
+                        } else {
+                            out.push(Action::ProbePending {
+                                rule_id: rule.id,
+                                rule_name: rule.name.clone(),
+                                severity: rule.severity.clone(),
+                                probe_id: probe.id.clone(),
+                                value,
+                                channels,
+                            });
+                        }
+                    }
+                }
+                Phase::Pending => {
+                    if satisfied {
+                        let since = state.condition_since.unwrap_or(ctx.now);
+                        if ctx.now - since >= rule.duration_secs {
+                            out.push(Action::ProbeFire {
+                                rule_id: rule.id,
+                                rule_name: rule.name.clone(),
+                                severity: rule.severity.clone(),
+                                probe_id: probe.id.clone(),
+                                value,
+                                channels,
+                            });
+                        }
+                    } else {
+                        out.push(Action::ProbeCancelPending {
+                            rule_id: rule.id,
+                            probe_id: probe.id.clone(),
+                        });
+                    }
+                }
+                Phase::Firing => {
+                    if !satisfied {
+                        out.push(Action::ProbeRecover {
+                            rule_id: rule.id,
+                            rule_name: rule.name.clone(),
+                            severity: rule.severity.clone(),
+                            probe_id: probe.id.clone(),
+                            value,
+                            channels,
+                        });
+                    }
+                }
+            }
+        }
+    }
     out
 }
 
@@ -366,6 +528,33 @@ pub fn compare(value: f64, op: &str, threshold: f64) -> Option<bool> {
 /// `host_scope`：`*` / `name:<host>` / `group:<gid>` / `label:k=v[,...]`（全部逗号分隔项为 AND）。
 pub fn scope_matches(scope: &str, host: &HostView) -> bool {
     scope_covers(scope, host, None, &host.group_id)
+}
+
+/// 静默/维护窗口对探测的覆盖：`*`、`probe:<id>`、`rule:<id>`（逗号分隔 AND）。
+fn scope_covers_probe(scope: &str, probe: &ProbeView, rule: Option<&Rule>) -> bool {
+    let scope = scope.trim();
+    if scope.is_empty() || scope == "*" {
+        return true;
+    }
+    for part in scope.split(',') {
+        let p = part.trim();
+        if p.is_empty() || p == "*" {
+            continue;
+        }
+        if let Some(rest) = p.strip_prefix("probe:") {
+            if probe.id != rest {
+                return false;
+            }
+        } else if let Some(rest) = p.strip_prefix("rule:") {
+            match rule {
+                Some(r) if r.id.to_string() == rest => {}
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn scope_covers(scope: &str, host: &HostView, rule: Option<&Rule>, group_id: &str) -> bool {
@@ -412,6 +601,10 @@ fn scope_covers(scope: &str, host: &HostView, rule: Option<&Rule>, group_id: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::LazyLock;
+
+    static EMPTY_PROBE_STATES: LazyLock<HashMap<(i64, String), StateRow>> = LazyLock::new(HashMap::new);
+    static EMPTY_PROBE_TRANSITIONS: LazyLock<HashMap<(i64, String), i64>> = LazyLock::new(HashMap::new);
 
     fn host(id: i64, name: &str, cpu: f64, online: bool) -> HostView {
         HostView {
@@ -462,12 +655,14 @@ mod tests {
         TickCtx {
             now,
             offline_secs: 60,
-            cooldown_secs: 300,
             flapping_threshold: 6,
             rules,
             hosts,
             states,
             transitions,
+            probes: &[],
+            probe_states: LazyLock::force(&EMPTY_PROBE_STATES),
+            probe_transitions: LazyLock::force(&EMPTY_PROBE_TRANSITIONS),
             open_alert_hosts,
             open_down_hosts,
             silences,
@@ -663,6 +858,25 @@ mod tests {
         assert!(!scope_matches("label:os=debian", &h));
         assert!(scope_matches("group:g1", &h));
         assert!(scope_matches("label:os=ubuntu,name:h1", &h));
+    }
+
+    #[test]
+    fn probe_scope_and_value() {
+        let p = ProbeView {
+            id: "p1".into(),
+            ok: Some(false),
+            latency_ms: Some(120.0),
+            cert_days_left: Some(7.5),
+            ..Default::default()
+        };
+        assert_eq!(probe_value(&p, "probe_ok"), Some(0.0));
+        assert_eq!(probe_value(&p, "probe_latency_ms"), Some(120.0));
+        assert_eq!(probe_value(&p, "probe_cert_days"), Some(7.5));
+        assert_eq!(probe_value(&p, "cpu"), None);
+        assert!(probe_scope_matches("*", "p1"));
+        assert!(probe_scope_matches("probe:p1", "p1"));
+        assert!(!probe_scope_matches("probe:p2", "p1"));
+        assert!(probe_scope_matches("probe:p2,probe:p1", "p1"));
     }
 
     #[test]

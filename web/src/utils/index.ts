@@ -122,7 +122,7 @@ export function diskUsagePercent(disk: DiskSample) {
   return Math.round((disk.used / disk.total) * 100)
 }
 
-/** 内存/磁盘单位：服务端 memory 与 swap 字段为 **KB**（采集器 bytes/1024）；换算成字节仅供格式化。 */
+/** 内存/swap 单位：服务端 memory 与 swap 字段为 **KiB**（采集器 bytes/1024，各平台一致）；换算成字节仅供格式化。 */
 export function kbToBytes(kb: number) {
   return kb * 1024
 }

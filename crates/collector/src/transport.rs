@@ -11,6 +11,14 @@ use std::time::Duration;
 const HDR_CONTENT_TYPE: &str = "content-type";
 const PROTOBUF_CT: &str = "application/x-protobuf";
 
+/// 上报结果分类：401 终止重试；Deferred 可重试；Sent 已确认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendOutcome {
+    Sent,
+    Deferred,
+    Unauthorized,
+}
+
 pub struct Transport {
     client: reqwest::Client,
     addr: String,
@@ -18,7 +26,8 @@ pub struct Transport {
     key_id: String,
     secret_hex: String,
     state_path: PathBuf,
-    gap_strikes: u32,
+    /// 下一次上报携带 seq_reset=true（缺口后显式重同步）
+    reset_next: bool,
 }
 
 /// 序号持久化文件：{ "seq": N }
@@ -52,7 +61,7 @@ impl Transport {
             key_id: key_id.to_string(),
             secret_hex: secret_hex.to_string(),
             state_path: state_path.to_path_buf(),
-            gap_strikes: 0,
+            reset_next: false,
         })
     }
 
@@ -104,12 +113,16 @@ impl Transport {
         ))
     }
 
-    /// 上报一个样本。返回 Ok(()) 当且仅当服务器 204（Accept/Replay 幂等）。
-    /// seq 递增策略：204 → +1；400（缺口/超时）→ 保持原 seq 重试；401 → 终止（凭证失效）。
-    pub async fn send(&mut self, mut req: ReportRequest, rng: &mut u64) -> Result<bool> {
-        let seq = self.load_seq() + 1;
+    /// 上报一个样本。
+    /// - 204 → Sent（本地 seq 按响应头 `X-Seq-Last` 同步；状态丢失时 O(1) 追平）
+    /// - 400 缺口 → 下一次重试携带 `seq_reset=true`（带签名）请求服务端显式重同步
+    /// - 401 → Unauthorized（调用方停止无效重试）
+    /// - 429/网络/5xx → Deferred（由调用方非阻塞退避）
+    pub async fn send(&mut self, mut req: ReportRequest, rng: &mut u64) -> Result<SendOutcome> {
+        let seq = self.load_seq().saturating_add(1);
         req.seq = seq;
         req.ts = crate::probe::now_secs();
+        req.seq_reset = self.reset_next || seq == 1;
 
         let body = req.encode_to_vec();
         let canonical = hmac::canonical_for_body(&self.host_id, &self.key_id, req.ts as i64, seq, &body);
@@ -131,27 +144,43 @@ impl Transport {
 
         match resp {
             Ok(r) if r.status().as_u16() == 204 => {
-                self.save_seq(seq);
-                Ok(true)
-            }
-            Ok(r) if r.status().as_u16() == 400 => {
-                // 缺口/超时：保持该 seq，下次重试（严格递增策略）
-                let text = r.text().await.unwrap_or_default();
-                if text.contains("sequence gap") {
-                    self.gap_strikes += 1;
-                    if self.gap_strikes >= 3 {
-                        // 自愈：本地状态与服务器不一致（旧 state/库重置）→ 重置后从 seq=1 追补；
-                        // 已确认序号由服务端 Replay 幂等吞噬，最终收敛。
-                        tracing::warn!("persistent gap: resetting local seq state");
-                        self.save_seq(0);
-                        self.gap_strikes = 0;
+                self.reset_next = false;
+                let mut next_seq = seq;
+                if let Some(server_last) = r
+                    .headers()
+                    .get("x-seq-last")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    if server_last > next_seq {
+                        tracing::warn!(
+                            local_seq = seq,
+                            server_seq_last = server_last,
+                            "syncing local seq from X-Seq-Last"
+                        );
+                        next_seq = server_last;
                     }
                 }
-                tracing::warn!(status = 400, seq, "gap or bad request; will retry same seq");
-                Ok(false)
+                self.save_seq(next_seq);
+                Ok(SendOutcome::Sent)
+            }
+            Ok(r) if r.status().as_u16() == 400 => {
+                let text = r.text().await.unwrap_or_default();
+                if text.contains("sequence gap") {
+                    self.reset_next = true;
+                    tracing::warn!(
+                        status = 400,
+                        seq,
+                        "sequence gap; next attempt requests signed seq resync"
+                    );
+                } else {
+                    tracing::warn!(status = 400, seq, "bad request; will retry same seq");
+                }
+                Ok(SendOutcome::Deferred)
             }
             Ok(r) if r.status().as_u16() == 401 => {
-                bail!("credential rejected (401): re-register and update client.toml");
+                let _ = r.text().await;
+                Ok(SendOutcome::Unauthorized)
             }
             Ok(r) if r.status().as_u16() == 429 => {
                 let retry = r
@@ -161,18 +190,18 @@ impl Transport {
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(1);
                 tracing::warn!(status = 429, "queue full, backing off {retry}s");
-                Ok(false)
+                Ok(SendOutcome::Deferred)
             }
             Ok(r) => {
-                bail!("unexpected status {}", r.status());
+                tracing::warn!(status = %r.status(), "unexpected response; will retry");
+                Ok(SendOutcome::Deferred)
             }
             Err(e) => {
-                // 网络错误：jitter 退避（上层负责 sleep）
+                // 不在此处阻塞 sleep（async 上下文）：由调用方按 Deferred 做非阻塞退避
                 *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let jitter_ms = 500 + (*rng % 1500);
-                tracing::warn!(error = %e, "send failed, jitter backoff");
-                std::thread::sleep(Duration::from_millis(jitter_ms));
-                Ok(false)
+                tracing::warn!(error = %e, jitter_ms, "send failed; jitter backoff");
+                Ok(SendOutcome::Deferred)
             }
         }
     }

@@ -5,7 +5,8 @@ services:
     ports:
       - "8080:8080"
     volumes:
-      - ./stats.db:/data/stats.db
+      # 挂载数据目录（保留 stats.db / -wal / -shm；不要只挂载单个 db 文件）
+      - ./data:/data
       - ./config.toml:/data/config.toml:ro
       - ./certs:/data/certs:ro
     environment:

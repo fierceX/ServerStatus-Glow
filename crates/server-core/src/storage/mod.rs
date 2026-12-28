@@ -8,8 +8,49 @@ pub use cleanup::{cleanup_batch, CleanupReport, BATCH_ROWS};
 
 use crate::error::{Result, ServiceError};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
+
+/// 写延迟直方图分桶（毫秒）：用于 Prometheus histogram（可计算分位数）。
+pub const WRITE_LATENCY_BUCKETS_MS: [u64; 10] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 5000];
+
+/// 写队列运行指标（dispatcher 更新；零锁原子变量）。
+#[derive(Debug, Default)]
+pub struct WriteMetrics {
+    pub jobs: AtomicU64,
+    pub errors: AtomicU64,
+    pub latency_count: AtomicU64,
+    pub latency_sum_us: AtomicU64,
+    buckets: [AtomicU64; 10],
+}
+
+impl WriteMetrics {
+    pub fn observe(&self, elapsed: std::time::Duration, ok: bool) {
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        if !ok {
+            self.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.latency_count.fetch_add(1, Ordering::Relaxed);
+        self.latency_sum_us.fetch_add(us, Ordering::Relaxed);
+        let ms = elapsed.as_millis() as u64;
+        for (i, bound) in WRITE_LATENCY_BUCKETS_MS.iter().enumerate() {
+            if ms <= *bound {
+                self.buckets[i].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn bucket_counts(&self) -> Vec<u64> {
+        self.buckets.iter().map(|b| b.load(Ordering::Relaxed)).collect()
+    }
+
+    pub fn sum_seconds(&self) -> f64 {
+        self.latency_sum_us.load(Ordering::Relaxed) as f64 / 1_000_000.0
+    }
+}
 
 /// 写任务执行结果（ingest 需要三态；其余任务只关心 Ok/Err）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +83,7 @@ pub struct WriteQueue {
     low_tx: mpsc::Sender<WriteJob>,
     high_cap: usize,
     low_cap: usize,
+    metrics: Arc<WriteMetrics>,
 }
 
 impl WriteQueue {
@@ -55,16 +97,31 @@ impl WriteQueue {
     ) -> (WriteQueue, tokio::task::JoinHandle<()>) {
         let (high_tx, high_rx) = mpsc::channel::<WriteJob>(high_cap);
         let (low_tx, low_rx) = mpsc::channel::<WriteJob>(low_cap);
-        let handle = tokio::spawn(dispatcher(high_rx, low_rx, Arc::new(Mutex::new(conn))));
+        let metrics = Arc::new(WriteMetrics::default());
+        let handle = tokio::spawn(dispatcher(high_rx, low_rx, Arc::new(Mutex::new(conn)), metrics.clone()));
         (
             WriteQueue {
                 high_tx,
                 low_tx,
                 high_cap,
                 low_cap,
+                metrics,
             },
             handle,
         )
+    }
+
+    pub fn metrics(&self) -> Arc<WriteMetrics> {
+        self.metrics.clone()
+    }
+
+    /// 当前排队深度（已入队未消费）。
+    pub fn high_depth(&self) -> usize {
+        self.high_cap.saturating_sub(self.high_tx.capacity())
+    }
+
+    pub fn low_depth(&self) -> usize {
+        self.low_cap.saturating_sub(self.low_tx.capacity())
     }
 
     pub fn high_capacity(&self) -> usize {
@@ -134,6 +191,7 @@ async fn dispatcher(
     mut high_rx: mpsc::Receiver<WriteJob>,
     mut low_rx: mpsc::Receiver<WriteJob>,
     conn: Arc<Mutex<rusqlite::Connection>>,
+    metrics: Arc<WriteMetrics>,
 ) {
     loop {
         let job = tokio::select! {
@@ -143,6 +201,7 @@ async fn dispatcher(
         };
         let Some(job) = job else { break };
         let conn2 = conn.clone();
+        let started = Instant::now();
         let res = tokio::task::spawn_blocking(move || {
             let mut c = conn2.lock().expect("writer lock poisoned");
             (job.run)(&mut c)
@@ -152,6 +211,7 @@ async fn dispatcher(
             Ok(r) => r,
             Err(e) => Err(ServiceError::internal(format!("writer panicked: {e}"))),
         };
+        metrics.observe(started.elapsed(), ack_res.is_ok());
         if let Some(tx) = job.ack {
             let _ = tx.send(ack_res);
         }
@@ -291,9 +351,18 @@ fn check_migrate(conn: &rusqlite::Connection) -> Result<()> {
             )));
         }
     }
-    if version != 4 {
+    if version == 4 {
+        conn.execute_batch(SCHEMA_V5_SQL)?;
+        version = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != 5 {
+            return Err(ServiceError::internal(format!(
+                "migration v5 left user_version={version}"
+            )));
+        }
+    }
+    if version != 5 {
         return Err(ServiceError::invalid(format!(
-            "unsupported schema user_version={version} (expected 4)"
+            "unsupported schema user_version={version} (expected 5)"
         )));
     }
     Ok(())
@@ -319,8 +388,14 @@ pub const SCHEMA_V4_SQL: &str = include_str!(concat!(
     "/../../schema/migrations/004_vnstat_monthly.sql"
 ));
 
+/// v4 → v5：外部探测告警状态表（probe_alert_state / probe_alert_transitions）。
+pub const SCHEMA_V5_SQL: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../schema/migrations/005_probe_alert_state.sql"
+));
+
 /// 当前 schema 版本（= 最后一个迁移文件的编号）。
-pub const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// 极简只读连接池：上限 = `read_pool_size`；借出时 `Deref`，Drop 时自动归还。
 /// 超过上限时阻塞等待（调用方均在 `spawn_blocking` 中），不会无界开连接。

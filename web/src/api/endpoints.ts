@@ -3,8 +3,10 @@ import { http, jsonInit } from './http'
 import type {
   AlertState,
   AuditEntry,
+  ChannelInfo,
   HistoryWindow,
   Incident,
+  ProbeDto,
   ProbeLatest,
   Rule,
   RuleReq,
@@ -139,8 +141,11 @@ export const adminApi = {
   audit: {
     list: () => http<AuditEntry[]>('/api/v1/admin/audit', { headers: authHeaders() }),
   },
+  channels: {
+    list: () => http<ChannelInfo[]>('/api/v1/admin/channels', { headers: authHeaders() }),
+  },
   probes: {
-    list: () => http<ProbeLatest[]>('/api/v1/admin/probes', { headers: authHeaders() }),
+    list: () => http<ProbeDto[]>('/api/v1/admin/probes', { headers: authHeaders() }),
     upsert: (body: unknown) => http<unknown>('/api/v1/admin/probes', authInit(body)),
     remove: (id: string) => http<void>(`/api/v1/admin/probes/${id}`, authInit(undefined, 'DELETE')),
   },

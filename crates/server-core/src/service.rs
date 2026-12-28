@@ -73,7 +73,7 @@ fn history_points_raw(
     limit: u32,
     with_disks: bool,
 ) -> Result<(Vec<HistoryPoint>, Option<i64>)> {
-    let from = cursor.map(|c| c + 1).unwrap_or(start);
+    let from = cursor.map(|c| (c + 1).max(start)).unwrap_or(start);
     let lim = limit.clamp(1, 2000) as i64;
     let mut stmt = conn.prepare(
         "SELECT ts, cpu, memory_used, network_in, network_out, network_rx, network_tx,
@@ -173,7 +173,7 @@ fn history_points_agg(
     with_disks: bool,
 ) -> Result<(Vec<HistoryPoint>, Option<i64>)> {
     let g = gran.as_secs();
-    let from = cursor.map(|c| c + 1).unwrap_or(start);
+    let from = cursor.map(|c| (c + 1).max(start)).unwrap_or(start);
     let lim = limit.clamp(1, 2000) as i64;
     let mut stmt = conn.prepare(
         "SELECT bucket_ts, cpu_avg, cpu_max, mem_avg, mem_max, net_in_delta, net_out_delta,
@@ -330,16 +330,14 @@ impl QueryService for SqlQueryService {
                                 custom: vec![],
                                 sys_info,
                                 vnstat: None,
-                                updated: 0,
+                                updated: r.get::<_, i64>(6)?,
                             },
                             ts,
-                            r.get::<_, i64>(5)?,
                         ))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 let mut out: Vec<HostSnapshot> = Vec::new();
-                for (mut snap, ts, created) in rows {
-                    let _ = created;
+                for (mut snap, ts) in rows {
                     if let Some(ts) = ts {
                         snap.online = now - ts <= offline;
                         // 磁盘/网络质量：取该 ts 快照
@@ -443,25 +441,51 @@ impl QueryService for SqlQueryService {
             let host_name = match &q.host {
                 Some(h) if !h.is_empty() => h.clone(),
                 _ => {
-                    // 无 host：返回全部主机（按 name 排序，逐主机拼装，截断到 limit）
+                    // 无 host：多主机全局分页。
+                    // 排序 (ts, host_id)；cursor 为不透明整数（高 bits=ts，低 20 bits=host_id），
+                    // 避免旧实现逐主机分页时用最后一个主机的 next_cursor 覆盖全局游标。
+                    const CURSOR_HOST_BITS: u32 = 20;
+                    let host_mask: i64 = (1 << CURSOR_HOST_BITS) - 1;
+                    let decode = |c: i64| -> (i64, i64) { (c >> CURSOR_HOST_BITS, c & host_mask) };
+                    let encode = |ts: i64, host_id: i64| -> i64 { (ts << CURSOR_HOST_BITS) | (host_id & host_mask) };
+                    let gran = q.granularity.unwrap_or_else(|| self.auto_granularity(q.start, q.end));
                     let metas = self.hosts_meta(&HostFilter::default()).await?;
-                    let mut all_points = Vec::new();
-                    let mut next: Option<i64> = None;
+                    let limit = q.limit.clamp(1, 2000) as usize;
+                    let cursor_pair = q.cursor.map(decode);
+                    let mut collected: Vec<(i64, i64, HistoryPoint)> = Vec::new();
+                    let mut any_truncated = false;
                     for m in metas {
-                        if all_points.len() as u32 >= q.limit {
-                            break;
-                        }
                         let mut sub = q.clone();
                         sub.host = Some(m.name.clone());
+                        sub.granularity = Some(gran);
+                        sub.limit = limit as u32;
+                        // 从游标 ts 重新拉取，再按 (ts, host_id) 复合条件过滤已返回部分
+                        sub.cursor = cursor_pair.map(|(ts, _)| ts.saturating_sub(1));
                         let w = self.history(sub).await?;
-                        all_points.extend(w.points);
-                        next = w.next_cursor;
+                        if w.next_cursor.is_some() {
+                            any_truncated = true;
+                        }
+                        for p in w.points {
+                            if let Some(cp) = cursor_pair {
+                                if (p.ts, m.id) <= cp {
+                                    continue;
+                                }
+                            }
+                            collected.push((p.ts, m.id, p));
+                        }
                     }
-                    let gran = q.granularity.unwrap_or_else(|| self.auto_granularity(q.start, q.end));
+                    collected.sort_by_key(|a| (a.0, a.1));
+                    let truncated = any_truncated || collected.len() > limit;
+                    let next = if truncated && !collected.is_empty() {
+                        collected.truncate(limit);
+                        collected.last().map(|(ts, id, _)| encode(*ts, *id))
+                    } else {
+                        None
+                    };
                     return Ok(HistoryWindow {
                         host: None,
                         granularity: gran.as_secs(),
-                        points: all_points,
+                        points: collected.into_iter().map(|(_, _, p)| p).collect(),
                         next_cursor: next,
                     });
                 }
@@ -533,7 +557,7 @@ impl QueryService for SqlQueryService {
                 sql.push_str(" ORDER BY st.fired_at LIMIT ");
                 sql.push_str(&lim.to_string());
                 let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt
+                let mut out = stmt
                     .query_map(rusqlite::params![q.host.as_deref()], |r| {
                         Ok(AlertState {
                             rule_id: r.get(0)?,
@@ -552,7 +576,42 @@ impl QueryService for SqlQueryService {
                         })
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(rows)
+
+                // 探测类告警：host_id 固定 0，host_name = probe_id；与主机告警合并排序。
+                let mut psql = String::from(
+                    "SELECT st.rule_id, r.name, st.probe_id, st.phase, st.condition_since,\n\
+                        st.fired_at, st.last_transition_at, st.last_notified_at, st.cooldown_until,\n\
+                        st.flapping_count, st.last_value, st.last_eval_ts\n\
+                     FROM probe_alert_state st \
+                     JOIN alert_rules r ON r.id = st.rule_id \
+                     WHERE st.phase = 'firing' AND (?1 IS NULL OR st.probe_id = ?1)\n\
+                     ORDER BY st.fired_at LIMIT ",
+                );
+                psql.push_str(&lim.to_string());
+                let mut pstmt = conn.prepare(&psql)?;
+                let probes = pstmt
+                    .query_map(rusqlite::params![q.host.as_deref()], |r| {
+                        Ok(AlertState {
+                            rule_id: r.get(0)?,
+                            rule_name: r.get(1)?,
+                            host_id: 0,
+                            host_name: r.get(2)?,
+                            phase: r.get(3)?,
+                            condition_since: r.get(4)?,
+                            fired_at: r.get(5)?,
+                            last_transition_at: r.get(6)?,
+                            last_notified_at: r.get(7)?,
+                            cooldown_until: r.get(8)?,
+                            flapping_count: r.get(9)?,
+                            last_value: r.get(10)?,
+                            last_eval_ts: r.get(11)?,
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                out.extend(probes);
+                out.sort_by_key(|a| a.fired_at.unwrap_or(0));
+                out.truncate(lim as usize);
+                Ok(out)
             })
             .await
             .map_err(|e| ServiceError::internal(format!("alerts task panic: {e}")))?
@@ -605,11 +664,22 @@ impl QueryService for SqlQueryService {
     fn uptime(&self, q: UptimeQuery) -> BoxFuture<'_, Result<UptimeReport>> {
         let store = self.store.clone();
         Box::pin(async move {
-            let (start, gran) = match q.range {
-                UptimeRange::Day => (now_ts() - 86400, Granularity::Minute),
-                UptimeRange::Month => (now_ts() - 86400 * 30, Granularity::Hour),
-                UptimeRange::Year => (now_ts() - 86400 * 365, Granularity::Day),
+            let range_secs = match q.range {
+                UptimeRange::Day => 86400,
+                UptimeRange::Month => 86400 * 30,
+                UptimeRange::Year => 86400 * 365,
             };
+            let gran = match q.range {
+                UptimeRange::Day => Granularity::Minute,
+                UptimeRange::Month => Granularity::Hour,
+                UptimeRange::Year => Granularity::Day,
+            };
+            let g = gran.as_secs();
+            let now = now_ts();
+            // 窗口按 bucket 对齐；end 为当前未完成 bucket 的起点（排除，不计入分母）
+            let raw_start = now - range_secs;
+            let start = raw_start - raw_start.rem_euclid(g);
+            let end = now - now.rem_euclid(g);
             let conn = tokio::task::spawn_blocking(move || store.read())
                 .await
                 .map_err(|e| ServiceError::internal(format!("uptime read panic: {e}")))??;
@@ -620,34 +690,41 @@ impl QueryService for SqlQueryService {
                 let Some(host_id) = host_id else {
                     return Err(ServiceError::NotFound(format!("host {}", q.host)));
                 };
-                let (up_sum, expected): (f64, i64) = conn.query_row(
-                    "SELECT COALESCE(SUM(online_ratio), 0), 0 FROM agg_stats \
-                     WHERE host_id=?1 AND granularity=?2 AND bucket_ts>=?3",
-                    [host_id, gran.as_secs(), start],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                // online4/online6 均为 NULL 的上报在 1m 聚合中按 0.0 计入（视为不可用）；
+                // 缺失 bucket 同样计入不可用：分母 = 窗口内应有点数。
+                let up_sum: f64 = conn.query_row(
+                    "SELECT COALESCE(SUM(online_ratio), 0) FROM agg_stats \
+                     WHERE host_id=?1 AND granularity=?2 AND bucket_ts>=?3 AND bucket_ts<?4",
+                    rusqlite::params![host_id, g, start, end],
+                    |r| r.get(0),
                 )?;
-                // 缺失 bucket 计入不可用：分母 = 窗口内应有点数
-                let expected = expected.max(((now_ts() - start) / gran.as_secs()).max(1));
+                let expected = ((end - start).max(0) / g).max(1);
                 let ratio = (up_sum / expected as f64).clamp(0.0, 1.0);
-                let (incident_count, downtime): (i64, i64) = conn.query_row(
-                    "SELECT COUNT(*), COALESCE(SUM(COALESCE(ended_at, ?4) - started_at), 0) \
-                     FROM incidents WHERE host_id=?1 AND kind='NodeDown' AND started_at>=?3",
-                    rusqlite::params![host_id, gran.as_secs(), start, now_ts()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                // MTTR 仅统计已关闭 Incident；未关闭 Incident 仅计入当前停机时长（downtime）
+                let (incident_count, closed_count, downtime, closed_downtime): (i64, i64, i64, i64) = conn.query_row(
+                    "SELECT COUNT(*), \
+                                COALESCE(SUM(CASE WHEN ended_at IS NOT NULL THEN 1 ELSE 0 END), 0), \
+                                COALESCE(SUM(COALESCE(ended_at, ?4) - started_at), 0), \
+                                COALESCE(SUM(CASE WHEN ended_at IS NOT NULL THEN ended_at - started_at ELSE 0 END), 0) \
+                         FROM incidents WHERE host_id=?1 AND kind='NodeDown' AND started_at>=?3",
+                    rusqlite::params![host_id, g, start, now],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )?;
-                let window = (now_ts() - start).max(1);
-                let (mttr_secs, mtbf_secs) = if incident_count > 0 {
-                    (
-                        Some(downtime as f64 / incident_count as f64),
-                        Some(((window - downtime).max(0)) as f64 / incident_count as f64),
-                    )
+                let window = (end - start).max(1);
+                let mttr_secs = if closed_count > 0 {
+                    Some(closed_downtime as f64 / closed_count as f64)
                 } else {
-                    (None, None)
+                    None
+                };
+                let mtbf_secs = if incident_count > 0 {
+                    Some(((window - downtime).max(0)) as f64 / incident_count as f64)
+                } else {
+                    None
                 };
                 Ok(UptimeReport {
                     host: q.host,
                     range: q.range,
-                    granularity: gran.as_secs(),
+                    granularity: g,
                     total_buckets: expected,
                     up_buckets: up_sum.round() as i64,
                     ratio,
@@ -672,9 +749,9 @@ impl QueryService for SqlQueryService {
                 if done {
                     return None;
                 }
-                let mut qq = q.clone();
-                qq.cursor = None;
-                match svc.history(qq).await {
+                // 保持传入的 cursor（第一页为调用方原始值，后续页为上页 next_cursor）；
+                // 之前每轮清空 cursor 会导致 >limit 的结果无限重复第一页。
+                match svc.history(q.clone()).await {
                     Ok(win) => {
                         let more = win.next_cursor.is_some();
                         let mut out = String::new();

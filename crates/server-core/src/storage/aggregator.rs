@@ -8,9 +8,13 @@ use super::{Ack, WriteQueue};
 use crate::domain::Granularity;
 use crate::error::{Result, ServiceError};
 use crate::storage::SqliteStore;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub type NowFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// 尾部回看窗口（bucket 数）：用于重试窗口内缺口与迟到数据重聚合。
+const RETRY_WINDOW_BUCKETS: i64 = 6;
 
 pub const CASCADE: [Granularity; 5] = [
     Granularity::Minute,
@@ -90,11 +94,7 @@ impl Aggregator {
         .await
         .map_err(|e| ServiceError::internal(format!("agg read panic: {e}")))??;
 
-        let start = match (last_bucket, min_raw) {
-            (Some(lb), _) => lb + g,
-            (None, Some(mr)) => mr - (mr % g),
-            (None, None) => return Ok(0),
-        };
+        let floor = min_raw.map(|mr| mr - mr.rem_euclid(g)).unwrap_or(0).max(0);
 
         // 最后一个“已关闭”bucket：bucket_ts + g <= bound
         let bound = if self.max_lookback_secs > 0 {
@@ -102,13 +102,42 @@ impl Aggregator {
         } else {
             now
         };
-        let closed = bound - (bound % g) - g;
-        if start > closed {
+        let closed = bound - bound.rem_euclid(g) - g;
+        if closed < floor {
             return Ok(0);
         }
 
+        let mut written = 0usize;
+
+        // 1) 尾部回看：窗口内已存在/缺口 bucket 重新计算；内容未变不写（幂等）。
+        //    既捕捉迟到数据，也让窗口内曾跳过的缺口在后续 tick 得以重试。
+        if let Some(lb) = last_bucket {
+            let retry_from = (lb - (RETRY_WINDOW_BUCKETS - 1) * g).max(floor).max(0);
+            let retry_to = lb.min(closed);
+            let mut b = retry_from;
+            while b <= retry_to {
+                if gran != Granularity::Minute {
+                    let prev = prev_gran(gran).unwrap_or(Granularity::Day).as_secs();
+                    let expect = g / prev;
+                    if self.count_upstream(host_id, prev, b, b + g).await? < expect {
+                        b += g;
+                        continue;
+                    }
+                }
+                if let Some(row) = self.compute(host_id, gran, b).await? {
+                    if !self.is_unchanged(&row).await? {
+                        self.queue.submit_low_ack(move |conn| upsert_bucket(conn, &row)).await?;
+                        written += 1;
+                    }
+                }
+                b += g;
+            }
+        }
+
+        // 2) 新增 bucket：从 last_bucket+g 开始（或最早 raw），批量上限 batch_buckets。
+        let new_start = last_bucket.map(|lb| lb + g).unwrap_or(floor);
         let mut buckets: Vec<i64> = Vec::new();
-        let mut b = start;
+        let mut b = new_start;
         while b <= closed && buckets.len() < self.batch_buckets {
             // 上游覆盖检查：上一级必须有完整覆盖 [b, b+g)
             if gran != Granularity::Minute {
@@ -116,7 +145,7 @@ impl Aggregator {
                 let expect = g / prev;
                 let count = self.count_upstream(host_id, prev, b, b + g).await?;
                 if count < expect {
-                    // 缺口：跳过该 bucket（gap detected from committed agg tables）
+                    // 缺口：本轮跳过，若仍在尾部窗口内后续 tick 会重试
                     b += g;
                     continue;
                 }
@@ -125,7 +154,6 @@ impl Aggregator {
             b += g;
         }
 
-        let mut written = 0;
         for bucket_ts in buckets {
             let row = self.compute(host_id, gran, bucket_ts).await?;
             let Some(row) = row else { continue };
@@ -134,6 +162,14 @@ impl Aggregator {
             written += 1;
         }
         Ok(written)
+    }
+
+    async fn is_unchanged(&self, row: &AggRow) -> Result<bool> {
+        let conn = self.store.read()?;
+        let row = row.clone();
+        tokio::task::spawn_blocking(move || agg_row_unchanged(&conn, &row))
+            .await
+            .map_err(|e| ServiceError::internal(format!("agg compare panic: {e}")))?
     }
 
     async fn count_upstream(&self, host_id: i64, prev: i64, start: i64, end: i64) -> Result<i64> {
@@ -196,8 +232,25 @@ pub struct AggRow {
     pub net_out_delta: Option<f64>,
     pub online_ratio: Option<f64>,
     pub disks: Vec<crate::domain::DiskSample>,
-    pub net_quality: Vec<crate::domain::NetQualitySample>,
-    pub custom: Vec<crate::domain::CustomSample>,
+    pub net_quality: Vec<AggNetQuality>,
+    pub custom: Vec<AggCustomMetric>,
+}
+
+/// 聚合行里的网络质量（avg 与 max 必须分别来自原始/上层聚合，不能混用）。
+#[derive(Debug, Clone, Default)]
+pub struct AggNetQuality {
+    pub carrier: String,
+    pub latency_avg: Option<f64>,
+    pub latency_max: Option<f64>,
+    pub loss_avg: Option<f64>,
+}
+
+/// 聚合行里的自定义指标（保留 avg 与 max 两种口径）。
+#[derive(Debug, Clone, Default)]
+pub struct AggCustomMetric {
+    pub key: String,
+    pub avg_value: Option<f64>,
+    pub max_value: Option<f64>,
 }
 
 fn compute_from_raw(conn: &rusqlite::Connection, host_id: i64, bucket_ts: i64, g: i64) -> Result<Option<AggRow>> {
@@ -313,13 +366,7 @@ fn compute_from_agg(
     if count == 0 {
         return Ok(None);
     }
-    let disks = disks_agg(conn, host_id, bucket_ts, bucket_ts + g)?;
-    let disks = if disks.is_empty() {
-        // 从上级 agg_disk_stats 汇总
-        disks_agg_upper(conn, host_id, pg, bucket_ts, bucket_ts + g)?
-    } else {
-        disks
-    };
+    let disks = disks_agg_upper(conn, host_id, pg, bucket_ts, bucket_ts + g)?;
     let net_quality = net_quality_agg_upper(conn, host_id, pg, bucket_ts, bucket_ts + g)?;
     let custom = custom_agg_upper(conn, host_id, pg, bucket_ts, bucket_ts + g)?;
 
@@ -381,25 +428,36 @@ fn disks_agg_upper(
     )?;
     let rows = stmt
         .query_map([host_id, pg, start, end], |r| {
+            let total = r.get::<_, Option<f64>>(1)?.unwrap_or(0.0) as i64;
+            let used = r.get::<_, Option<f64>>(2)?.unwrap_or(0.0) as i64;
             Ok(crate::domain::DiskSample {
                 mount: r.get(0)?,
                 fs: String::new(),
-                total: r.get::<_, Option<f64>>(1)?.unwrap_or(0.0) as i64,
-                used: r.get::<_, Option<f64>>(2)?.unwrap_or(0.0) as i64,
-                free: 0,
+                total,
+                used,
+                free: (total - used).max(0),
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-fn net_quality_agg(
-    conn: &rusqlite::Connection,
-    host_id: i64,
-    start: i64,
-    end: i64,
-) -> Result<Vec<crate::domain::NetQualitySample>> {
-    net_quality_agg_sql(conn, host_id, start, end, "net_quality", "latency_ms", "loss_rate")
+fn net_quality_agg(conn: &rusqlite::Connection, host_id: i64, start: i64, end: i64) -> Result<Vec<AggNetQuality>> {
+    let mut stmt = conn.prepare(
+        "SELECT carrier, AVG(latency_ms), MAX(latency_ms), AVG(loss_rate) FROM net_quality \
+         WHERE host_id=?1 AND ts>=?2 AND ts<?3 GROUP BY carrier",
+    )?;
+    let rows = stmt
+        .query_map([host_id, start, end], |r| {
+            Ok(AggNetQuality {
+                carrier: r.get(0)?,
+                latency_avg: r.get(1)?,
+                latency_max: r.get(2)?,
+                loss_avg: r.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 fn net_quality_agg_upper(
@@ -408,64 +466,35 @@ fn net_quality_agg_upper(
     pg: i64,
     start: i64,
     end: i64,
-) -> Result<Vec<crate::domain::NetQualitySample>> {
+) -> Result<Vec<AggNetQuality>> {
     let mut stmt = conn.prepare(
-        "SELECT carrier, AVG(latency_avg), AVG(loss_avg) FROM agg_net_quality \
+        "SELECT carrier, AVG(latency_avg), MAX(latency_max), AVG(loss_avg) FROM agg_net_quality \
          WHERE host_id=?1 AND granularity=?2 AND bucket_ts>=?3 AND bucket_ts<?4 GROUP BY carrier",
     )?;
     let rows = stmt
         .query_map([host_id, pg, start, end], |r| {
-            Ok(crate::domain::NetQualitySample {
+            Ok(AggNetQuality {
                 carrier: r.get(0)?,
-                latency_ms: r.get(1)?,
-                loss_rate: r.get(2)?,
+                latency_avg: r.get(1)?,
+                latency_max: r.get(2)?,
+                loss_avg: r.get(3)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
-fn net_quality_agg_sql(
-    conn: &rusqlite::Connection,
-    host_id: i64,
-    start: i64,
-    end: i64,
-    table: &str,
-    lat: &str,
-    loss: &str,
-) -> Result<Vec<crate::domain::NetQualitySample>> {
-    let sql = format!(
-        "SELECT carrier, AVG({lat}), MAX({lat}), AVG({loss}) FROM {table} \
-         WHERE host_id=?1 AND ts>=?2 AND ts<?3 GROUP BY carrier"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
-        .query_map([host_id, start, end], |r| {
-            Ok::<_, rusqlite::Error>(crate::domain::NetQualitySample {
-                carrier: r.get(0)?,
-                latency_ms: r.get(1)?,
-                loss_rate: r.get(3)?,
-            })
-        })?
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
-}
-
-fn custom_agg(
-    conn: &rusqlite::Connection,
-    host_id: i64,
-    start: i64,
-    end: i64,
-) -> Result<Vec<crate::domain::CustomSample>> {
+fn custom_agg(conn: &rusqlite::Connection, host_id: i64, start: i64, end: i64) -> Result<Vec<AggCustomMetric>> {
     let mut stmt = conn.prepare(
         "SELECT key, AVG(value), MAX(value) FROM custom_metrics_raw \
          WHERE host_id=?1 AND ts>=?2 AND ts<?3 GROUP BY key",
     )?;
     let rows = stmt
         .query_map([host_id, start, end], |r| {
-            Ok(crate::domain::CustomSample {
+            Ok(AggCustomMetric {
                 key: r.get(0)?,
-                value: r.get(1)?,
+                avg_value: r.get(1)?,
+                max_value: r.get(2)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -478,20 +507,174 @@ fn custom_agg_upper(
     pg: i64,
     start: i64,
     end: i64,
-) -> Result<Vec<crate::domain::CustomSample>> {
+) -> Result<Vec<AggCustomMetric>> {
     let mut stmt = conn.prepare(
-        "SELECT key, AVG(avg_value) FROM agg_custom_metrics \
+        "SELECT key, AVG(avg_value), MAX(max_value) FROM agg_custom_metrics \
          WHERE host_id=?1 AND granularity=?2 AND bucket_ts>=?3 AND bucket_ts<?4 GROUP BY key",
     )?;
     let rows = stmt
         .query_map([host_id, pg, start, end], |r| {
-            Ok(crate::domain::CustomSample {
+            Ok(AggCustomMetric {
                 key: r.get(0)?,
-                value: r.get(1)?,
+                avg_value: r.get(1)?,
+                max_value: r.get(2)?,
             })
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+fn f64_close(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if x == y {
+                true
+            } else {
+                let scale = x.abs().max(y.abs()).max(1.0);
+                (x - y).abs() <= 1e-9 * scale
+            }
+        }
+        _ => false,
+    }
+}
+
+/// 判断待写聚合行与已提交内容是否一致（用于尾部回看重聚合的幂等跳过）。
+fn agg_row_unchanged(conn: &rusqlite::Connection, row: &AggRow) -> Result<bool> {
+    use rusqlite::OptionalExtension;
+    let existing = conn
+        .query_row(
+            "SELECT cpu_avg, cpu_max, mem_avg, mem_max, net_in_avg, net_in_max, net_out_avg, net_out_max,
+                    net_in_delta, net_out_delta, online_ratio
+             FROM agg_stats WHERE host_id=?1 AND bucket_ts=?2 AND granularity=?3",
+            [row.host_id, row.bucket_ts, row.granularity],
+            |r| {
+                Ok((
+                    r.get::<_, Option<f64>>(0)?,
+                    r.get::<_, Option<f64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<f64>>(4)?,
+                    r.get::<_, Option<f64>>(5)?,
+                    r.get::<_, Option<f64>>(6)?,
+                    r.get::<_, Option<f64>>(7)?,
+                    r.get::<_, Option<f64>>(8)?,
+                    r.get::<_, Option<f64>>(9)?,
+                    r.get::<_, Option<f64>>(10)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some(e) = existing else {
+        return Ok(false);
+    };
+    if !f64_close(e.0, row.cpu_avg)
+        || !f64_close(e.1, row.cpu_max)
+        || e.2 != row.mem_avg
+        || e.3 != row.mem_max
+        || !f64_close(e.4, row.net_in_avg)
+        || !f64_close(e.5, row.net_in_max)
+        || !f64_close(e.6, row.net_out_avg)
+        || !f64_close(e.7, row.net_out_max)
+        || !f64_close(e.8, row.net_in_delta)
+        || !f64_close(e.9, row.net_out_delta)
+        || !f64_close(e.10, row.online_ratio)
+    {
+        return Ok(false);
+    }
+
+    // 磁盘
+    let mut disks: HashMap<String, (i64, i64)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT mount, total_avg, used_avg FROM agg_disk_stats
+             WHERE host_id=?1 AND bucket_ts=?2 AND granularity=?3",
+        )?;
+        let rows = stmt.query_map([row.host_id, row.bucket_ts, row.granularity], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            ))
+        })?;
+        for item in rows {
+            let (m, t, u) = item?;
+            disks.insert(m, (t, u));
+        }
+    }
+    if disks.len() != row.disks.len() {
+        return Ok(false);
+    }
+    for d in &row.disks {
+        if disks.get(&d.mount) != Some(&(d.total, d.used)) {
+            return Ok(false);
+        }
+    }
+
+    // 网络质量
+    type NetQualityAgg = (Option<f64>, Option<f64>, Option<f64>);
+    let mut nqs: HashMap<String, NetQualityAgg> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT carrier, latency_avg, latency_max, loss_avg FROM agg_net_quality
+             WHERE host_id=?1 AND bucket_ts=?2 AND granularity=?3",
+        )?;
+        let rows = stmt.query_map([row.host_id, row.bucket_ts, row.granularity], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<f64>>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+                r.get::<_, Option<f64>>(3)?,
+            ))
+        })?;
+        for item in rows {
+            let (c, a, m, l) = item?;
+            nqs.insert(c, (a, m, l));
+        }
+    }
+    if nqs.len() != row.net_quality.len() {
+        return Ok(false);
+    }
+    for n in &row.net_quality {
+        let Some((la, lm, lo)) = nqs.get(&n.carrier) else {
+            return Ok(false);
+        };
+        if !f64_close(*la, n.latency_avg) || !f64_close(*lm, n.latency_max) || !f64_close(*lo, n.loss_avg) {
+            return Ok(false);
+        }
+    }
+
+    // 自定义指标
+    let mut customs: HashMap<String, (Option<f64>, Option<f64>)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT key, avg_value, max_value FROM agg_custom_metrics
+             WHERE host_id=?1 AND bucket_ts=?2 AND granularity=?3",
+        )?;
+        let rows = stmt.query_map([row.host_id, row.bucket_ts, row.granularity], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<f64>>(1)?,
+                r.get::<_, Option<f64>>(2)?,
+            ))
+        })?;
+        for item in rows {
+            let (k, a, m) = item?;
+            customs.insert(k, (a, m));
+        }
+    }
+    if customs.len() != row.custom.len() {
+        return Ok(false);
+    }
+    for c in &row.custom {
+        let Some((a, m)) = customs.get(&c.key) else {
+            return Ok(false);
+        };
+        if !f64_close(*a, c.avg_value) || !f64_close(*m, c.max_value) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn upsert_bucket(conn: &mut rusqlite::Connection, row: &AggRow) -> Result<Ack> {
@@ -535,7 +718,7 @@ fn upsert_bucket(conn: &mut rusqlite::Connection, row: &AggRow) -> Result<Ack> {
     for n in &row.net_quality {
         tx.execute(
             "INSERT INTO agg_net_quality(host_id, bucket_ts, granularity, carrier, latency_avg, latency_max, loss_avg)
-             VALUES(?1,?2,?3,?4,?5,?5,?6)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(host_id, bucket_ts, granularity, carrier) DO UPDATE SET
                 latency_avg=excluded.latency_avg, latency_max=excluded.latency_max, loss_avg=excluded.loss_avg",
             rusqlite::params![
@@ -543,18 +726,26 @@ fn upsert_bucket(conn: &mut rusqlite::Connection, row: &AggRow) -> Result<Ack> {
                 row.bucket_ts,
                 row.granularity,
                 n.carrier,
-                n.latency_ms,
-                n.loss_rate
+                n.latency_avg,
+                n.latency_max,
+                n.loss_avg
             ],
         )?;
     }
     for c in &row.custom {
         tx.execute(
             "INSERT INTO agg_custom_metrics(host_id, bucket_ts, granularity, key, avg_value, max_value)
-             VALUES(?1,?2,?3,?4,?5,?5)
+             VALUES(?1,?2,?3,?4,?5,?6)
              ON CONFLICT(host_id, bucket_ts, granularity, key) DO UPDATE SET
                 avg_value=excluded.avg_value, max_value=excluded.max_value",
-            rusqlite::params![row.host_id, row.bucket_ts, row.granularity, c.key, c.value],
+            rusqlite::params![
+                row.host_id,
+                row.bucket_ts,
+                row.granularity,
+                c.key,
+                c.avg_value,
+                c.max_value
+            ],
         )?;
     }
     tx.commit()?;

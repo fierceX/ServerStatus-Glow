@@ -18,7 +18,13 @@ export async function http<T>(url: string, init: RequestInit = {}, timeoutMs = 1
       const text = await resp.text().catch(() => '')
       throw new ApiError(resp.status, text || `HTTP ${resp.status}`)
     }
-    return (await resp.json()) as T
+    // 204/205 或空响应体（如 DELETE/无返回 PATCH）不尝试 JSON 解析
+    if (resp.status === 204 || resp.status === 205)
+      return undefined as T
+    const text = await resp.text()
+    if (!text)
+      return undefined as T
+    return JSON.parse(text) as T
   }
   finally {
     clearTimeout(timer)

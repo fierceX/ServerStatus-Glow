@@ -6,7 +6,7 @@ use clap::Parser;
 use glow_collector::config::ClientConfig;
 use glow_collector::platform::Collector;
 use glow_collector::probe::{NetQualityProbe, OnlineProbe};
-use glow_collector::transport::Transport;
+use glow_collector::transport::{SendOutcome, Transport};
 use glow_collector::PluginCollector;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -177,16 +177,26 @@ async fn main() -> Result<()> {
         }
 
         match transport.send(req, &mut rng).await {
-            Ok(true) => {
+            Ok(SendOutcome::Sent) => {
                 if cfg.debug {
                     tracing::debug!("report ok (seq advanced)");
                 }
             }
-            Ok(false) => {
+            Ok(SendOutcome::Deferred) => {
                 tracing::warn!("report deferred (gap/429/network); keeping seq");
+                // 非阻塞抖动退避（避免 async 中阻塞/紧循环）
+                rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let jitter_ms = 500 + (rng % 1500);
+                tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+            }
+            Ok(SendOutcome::Unauthorized) => {
+                tracing::error!("credential rejected (401): stopping retries");
+                anyhow::bail!(
+                    "credential rejected (401): re-register with --register-code and update host_id/key_id/secret in client.toml"
+                );
             }
             Err(e) => {
-                tracing::error!("report terminal: {e}");
+                tracing::error!("report failed: {e}");
             }
         }
 

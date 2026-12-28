@@ -102,6 +102,7 @@
 
     <AlertsPanel v-if="route === 'alerts'" />
     <StatusPage v-else-if="route === 'status'" />
+    <ReportsPanel v-else-if="route === 'reports'" />
     <AdminPanel v-else-if="route === 'admin'" />
     <ErrorBoundary v-else>
       <Transition name="popup-bottom">
@@ -201,6 +202,7 @@ import type { HistoryWindow, HostSnapshot } from '@/api/types'
 import AlertsPanel from '@/components/AlertsPanel.vue'
 import AdminPanel from '@/components/AdminPanel.vue'
 import ErrorBoundary from '@/components/ErrorBoundary.vue'
+import ReportsPanel from '@/components/ReportsPanel.vue'
 import ServerCard from '@/components/ServerCard.vue'
 import StatusPage from '@/components/StatusPage.vue'
 import { fmtNum, formatBytes, formatTime, labelsOf, uptimeOf } from '@/utils'
@@ -225,6 +227,7 @@ const routes = [
   { id: 'dashboard', label: '仪表盘' },
   { id: 'alerts', label: '告警' },
   { id: 'status', label: '状态页' },
+  { id: 'reports', label: '报表' },
   { id: 'admin', label: '管理' },
 ] as const
 type RouteId = (typeof routes)[number]['id']

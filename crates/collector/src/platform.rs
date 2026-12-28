@@ -22,6 +22,14 @@ pub struct SysSample {
     pub boot_time: u64,
 }
 
+/// 内存/swap 上报单位：KiB（bytes/1024）；Linux/macOS/FreeBSD 统一口径。
+pub(crate) const MEM_KIB: u64 = 1024;
+
+/// 字节 → 上报用 KiB（向下取整）。
+pub(crate) fn bytes_to_kib(bytes: u64) -> u64 {
+    bytes / MEM_KIB
+}
+
 /// 平台采样器（Linux/macOS/Windows）：sysinfo 跨平台实现。
 /// FreeBSD 使用 `platform_freebsd`（无系统库依赖，便于交叉编译）。
 #[cfg(not(target_os = "freebsd"))]
@@ -120,7 +128,6 @@ impl Collector {
         let cpu = self.sys.cpus().first().map(|c| c.cpu_usage() as f64).unwrap_or(0.0);
         self.last_cpu = cpu;
 
-        let unit: u64 = if cfg!(target_os = "macos") { 1000 } else { 1024 };
         let load = sysinfo::System::load_average();
 
         self.disks.refresh(false);
@@ -206,19 +213,23 @@ impl Collector {
             None
         };
 
+        // 内存/swap 统一按 KiB（bytes/1024）上报，所有平台一致（前端 kbToBytes ×1024 还原）。
+        let used_bytes = if cfg!(target_os = "macos") {
+            self.sys.total_memory().saturating_sub(self.sys.available_memory())
+        } else {
+            self.sys.used_memory()
+        };
+        let swap_total_bytes = self.sys.total_swap();
+
         ReportRequest {
             cpu,
             load_1: load.one,
             load_5: load.five,
             load_15: load.fifteen,
-            memory_total: self.sys.total_memory() / unit,
-            memory_used: if cfg!(target_os = "macos") {
-                (self.sys.total_memory() - self.sys.available_memory()) / unit
-            } else {
-                self.sys.used_memory() / unit
-            },
-            swap_total: self.sys.total_swap() / unit,
-            swap_used: self.sys.total_swap().saturating_sub(self.sys.free_swap()) / unit,
+            memory_total: bytes_to_kib(self.sys.total_memory()),
+            memory_used: bytes_to_kib(used_bytes),
+            swap_total: bytes_to_kib(swap_total_bytes),
+            swap_used: bytes_to_kib(swap_total_bytes.saturating_sub(self.sys.free_swap())),
             network_in: total_in,
             network_out: total_out,
             network_rx: rx,
@@ -462,6 +473,15 @@ mod zpool_tests {
             Some("alpine")
         );
         assert_eq!(parse_os_release("PRETTY_NAME=x\n"), None);
+    }
+
+    #[test]
+    fn memory_uses_binary_kib_on_all_platforms() {
+        // 24 GiB = 25769803776 bytes → 25165824 KiB（前端 ×1024 还原为 24 GiB）。
+        assert_eq!(MEM_KIB, 1024);
+        assert_eq!(bytes_to_kib(24 * 1024 * 1024 * 1024), 24 * 1024 * 1024);
+        assert_eq!(bytes_to_kib(1000), 0);
+        assert_eq!(bytes_to_kib(1024), 1);
     }
 
     #[test]

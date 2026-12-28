@@ -60,6 +60,8 @@ pub struct StatSample {
     pub host_id: String,
     pub key_id: String,
     pub seq: u64,
+    /// 客户端显式声明序号重同步（签名覆盖 body，因此该标志已认证）
+    pub seq_reset: bool,
     pub ts: i64,
     pub cpu: Option<f64>,
     pub load_1: Option<f64>,
@@ -330,6 +332,7 @@ impl StatSample {
             host_id: pb.host_id,
             key_id: pb.key_id,
             seq: pb.seq,
+            seq_reset: pb.seq_reset,
             ts: pb.ts as i64,
             cpu: none_if_nan(pb.cpu),
             load_1: none_if_nan(pb.load_1),

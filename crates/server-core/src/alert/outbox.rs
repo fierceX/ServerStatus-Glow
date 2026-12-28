@@ -1,13 +1,15 @@
 //! 通知 outbox（设计 §7.1/§3.9）：
 //! - 告警/恢复在同一写事务里写 `notification_outbox`（`(idempotency, channel)` 唯一）；
 //! - 本模块负责**消费**：幂等键去重、指数退避、attempts 上限、最终状态、`notification_log`；
-//! - **本期不注册任何渠道适配器**（D2）：没有渠道时规则 `notify_channels=[]` 就不会产生行；
-//!   即使存在行，也会被标记 failed 并记录“channel not configured”，不会静默丢任务。
+//! - 内置 `log` / `webhook`（可选 HMAC-SHA256 签名）渠道适配器由 server 启动时注入 registry；
+//!   规则 `notify_channels=[]` 不产生行；未配置/未注册的渠道行会标记 failed 并记录原因，不会静默丢任务。
 
 use crate::alert::engine::NowFn;
 use crate::error::{Result, ServiceError};
 use crate::storage::{Ack, SqliteStore, WriteQueue};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -18,8 +20,11 @@ pub struct NotifyEvent {
     pub payload: serde_json::Value,
 }
 
+/// 异步通知发送 future（避免在 async 运行时里做阻塞 I/O）。
+pub type NotifierFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
 pub trait Notifier: Send + Sync {
-    fn send(&self, event: &NotifyEvent) -> Result<()>;
+    fn send<'a>(&'a self, event: &'a NotifyEvent) -> NotifierFuture<'a>;
 }
 
 /// 渠道注册表（空 = 所有渠道未配置）。
@@ -114,7 +119,7 @@ impl OutboxWorker {
             };
             let outcome = match self.registry.get(&row.channel) {
                 None => Err(format!("channel not configured: {}", row.channel)),
-                Some(notifier) => notifier.send(&event).map_err(|e| e.to_string()),
+                Some(notifier) => notifier.send(&event).await.map_err(|e| e.to_string()),
             };
             let attempts = row.attempts + 1;
             let final_failure = outcome.is_err() && attempts >= self.max_attempts;
@@ -198,13 +203,17 @@ mod tests {
     }
 
     impl Notifier for CountingNotifier {
-        fn send(&self, _event: &NotifyEvent) -> Result<()> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                Err(ServiceError::internal("boom"))
-            } else {
-                Ok(())
-            }
+        fn send<'a>(&'a self, _event: &'a NotifyEvent) -> NotifierFuture<'a> {
+            let calls = self.calls.clone();
+            let fail = self.fail;
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                if fail {
+                    Err(ServiceError::internal("boom"))
+                } else {
+                    Ok(())
+                }
+            })
         }
     }
 

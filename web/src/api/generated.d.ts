@@ -38,6 +38,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/channels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** GET /api/v1/admin/channels — 已配置的通知渠道（只读；编辑 config.toml 后重启生效） */
+        get: operations["admin_channels_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/hosts": {
         parameters: {
             query?: never;
@@ -45,7 +62,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** GET /api/v1/admin/hosts（JWT） */
+        /** GET /api/v1/admin/hosts（JWT）— viewer 仅返回其 group_scope 内的主机 */
         get: operations["admin_hosts"];
         put?: never;
         /** POST /api/v1/admin/hosts */
@@ -461,7 +478,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** GET /healthz — DB 可读 + 聚合心跳新鲜（设计 §3.9：DB 可写/聚合心跳） */
+        /** GET /healthz — DB 可读+可写 + 聚合/清理心跳新鲜（设计 §3.9） */
         get: operations["healthz"];
         put?: never;
         post?: never;
@@ -540,6 +557,10 @@ export interface components {
             target: string;
             /** Format: int64 */
             ts: number;
+        };
+        ChannelInfoDto: {
+            kind: string;
+            name: string;
         };
         CustomMetricDto: {
             key: string;
@@ -816,6 +837,8 @@ export interface components {
             host_name: string;
             kernel_version: string;
             os_arch: string;
+            /** @description 发行版 ID（debian/ubuntu/…） */
+            os_distro: string;
             os_name: string;
             os_release: string;
         };
@@ -942,6 +965,25 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AdminAuthResp"];
+                };
+            };
+        };
+    };
+    admin_channels_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelInfoDto"][];
                 };
             };
         };

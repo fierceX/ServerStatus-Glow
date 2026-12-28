@@ -123,12 +123,14 @@ pub fn issue_api_key(conn: &Connection, user_id: i64) -> Result<Option<String>> 
     Ok(Some(key))
 }
 
-pub fn find_by_api_key(conn: &Connection, api_key: &str) -> Result<Option<(String, String)>> {
+pub fn find_by_api_key(conn: &Connection, api_key: &str) -> Result<Option<(String, String, String)>> {
     let hash = sha256_hex(api_key);
     Ok(conn
-        .query_row("SELECT username, role FROM users WHERE api_key_hash=?1", [hash], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            "SELECT username, role, group_scope FROM users WHERE api_key_hash=?1",
+            [hash],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()?)
 }
 
@@ -174,6 +176,8 @@ mod tests {
         let key = issue_api_key(&conn, id).unwrap().unwrap();
         let found = find_by_api_key(&conn, &key).unwrap().unwrap();
         assert_eq!(found.0, "alice");
+        assert_eq!(found.1, "admin");
+        assert_eq!(found.2, "");
         assert!(find_by_api_key(&conn, "glow_wrong").unwrap().is_none());
 
         audit(

@@ -20,6 +20,7 @@ declare module 'vue' {
     IconSettings: typeof import('./src/components/icon/IconSettings.vue')['default']
     IconUpload: typeof import('./src/components/icon/IconUpload.vue')['default']
     Progress: typeof import('./src/components/Progress.vue')['default']
+    ReportsPanel: typeof import('./src/components/ReportsPanel.vue')['default']
     ServerCard: typeof import('./src/components/ServerCard.vue')['default']
     SettingItem: typeof import('./src/components/SettingItem.vue')['default']
     StatusChart: typeof import('./src/components/StatusChart.vue')['default']

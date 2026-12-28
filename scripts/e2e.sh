@@ -16,8 +16,10 @@ db_path = "$DIR/stats.db"
 registration_codes = ["e2e-code"]
 internal_token = "it-token"
 # 告警引擎：e2e 需要快速观察，1s 一次
-
 alerts.tick_secs = 1
+
+[alerts.channels.log]
+type = "log"
 EOF
 
 SSR_MASTER_KEY=e2e-master SSR_ADMIN_PASS=testpass SSR_JWT_SECRET=testjwt \
@@ -92,7 +94,7 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/report" -H 'content
 
 # 11) M3：规则 CRUD + dry-run + 触发链路（alerts/incidents）
 RID=$(curl -fsS -X POST "$BASE/api/v1/admin/rules" -H "Authorization: Bearer $T" -H 'content-type: application/json' \
-  -d '{"name":"online-up","metric":"online","op":">=","threshold":1,"duration_secs":0,"severity":"warning"}' \
+  -d '{"name":"online-up","metric":"online","op":">=","threshold":1,"duration_secs":0,"severity":"warning","channels":["log"]}' \
   | sed -E 's/.*"id":([0-9]+).*/\1/')
 [ -n "$RID" ] && ok "create alert rule (id=$RID)" || bad "create alert rule"
 
@@ -106,6 +108,16 @@ for _ in $(seq 1 20); do
   sleep 0.5
 done
 [ -n "$FIRED" ] && ok "rule fires -> /alerts" || bad "rule fires -> /alerts"
+
+# M3 通知闭环：outbox 消费 → log 渠道交付（/metrics 计数）
+DELIVERED=""
+for _ in $(seq 1 30); do
+  M=$(curl -fsS "$BASE/metrics" || true)
+  N=$(echo "$M" | awk '/^glow_outbox_delivered_total /{print $2}')
+  [ "${N:-0}" -ge 1 ] && { DELIVERED=1; break; }
+  sleep 0.5
+done
+[ -n "$DELIVERED" ] && ok "outbox delivered via log channel" || bad "outbox delivery"
 
 curl -fsS "$BASE/api/v1/incidents" | grep -q '"kind":"Alert"' \
   && ok "alert incident created" || bad "alert incident created"
@@ -164,8 +176,16 @@ CODE=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/v1/admin/prob
 
 # 15) M5：metrics + export 扩展
 curl -fsS "$BASE/metrics" | grep -q 'glow_ingest_total' && ok "metrics exposed" || bad "metrics exposed"
+curl -fsS "$BASE/metrics" | grep -q 'glow_write_duration_seconds_bucket' && ok "metrics write histogram" || bad "metrics write histogram"
+curl -fsS "$BASE/metrics" | grep -q 'glow_outbox_pending' && ok "metrics outbox backlog" || bad "metrics outbox backlog"
 curl -fsS "$BASE/api/v1/export?kind=disks&host=$HOST&start=$(( $(date +%s) - 120 ))&end=$(( $(date +%s) + 5 ))" \
   | grep -q '^host,ts,mount' && ok "export kind=disks" || bad "export kind=disks"
+CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/v1/export?kind=history&host=$HOST&start=$(( $(date +%s) - 120 ))&end=$(( $(date +%s) + 5 ))&format=xml")
+[ "$CODE" = "400" ] && ok "export unsupported format 400" || bad "export unsupported format 400 (got $CODE)"
+
+# 15b) 管理：已配置通知渠道只读列表
+curl -fsS "$BASE/api/v1/admin/channels" -H "Authorization: Bearer $T" | grep -q '"name":"log".*"kind":"log"' \
+  && ok "admin channels list" || bad "admin channels list"
 
 # 16) SPA
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")

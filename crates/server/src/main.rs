@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod api;
 mod dto;
 mod metrics;
+mod notify;
 mod probes;
 mod tls;
 
@@ -146,10 +147,11 @@ async fn main() -> anyhow::Result<()> {
                 match res {
                     Ok(_) => {
                         let n = deleted.load(Ordering::SeqCst);
+                        // 成功执行即更新清理心跳（即使本轮 0 行待清理）
+                        cleanup_health.mark_cleanup(glow_server_core::time::now_seconds());
                         if n == 0 {
                             break;
                         }
-                        cleanup_health.mark_cleanup(glow_server_core::time::now_seconds());
                         tracing::debug!(rows = n, "cleanup batch deleted");
                     }
                     Err(e) => {
@@ -224,10 +226,18 @@ async fn main() -> anyhow::Result<()> {
             }
         });
 
+        // 通知渠道按配置构建（webhook/log）；未配置时 outbox 行为不变（未配置渠道会重试至 failed）。
+        let registry = match notify::build_registry(&alerts_cfg.channels) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "failed to build notification channels");
+                std::process::exit(2);
+            }
+        };
         let outbox = OutboxWorker::new(
             store.clone(),
             queue.clone(),
-            Arc::new(ChannelRegistry::new()),
+            Arc::new(registry),
             Arc::new(glow_server_core::time::now_seconds),
             alerts_cfg.outbox_max_attempts,
         );
@@ -295,6 +305,15 @@ async fn main() -> anyhow::Result<()> {
         metrics: metrics.clone(),
         db_path: Some(std::path::PathBuf::from(&cfg.file.db_path)),
         register_rate: api::RateLimiter::new(5, 60),
+        auth_rate: api::RateLimiter::new(5, 300),
+        trusted_proxies: cfg.file.trusted_proxies.clone(),
+        configured_channels: cfg
+            .file
+            .alerts
+            .channels
+            .iter()
+            .map(|(name, ch)| (name.clone(), ch.kind.clone()))
+            .collect(),
     });
 
     let app = api::router(state).layer(tower_http::trace::TraceLayer::new_for_http());

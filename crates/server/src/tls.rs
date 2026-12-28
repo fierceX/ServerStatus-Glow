@@ -66,10 +66,13 @@ pub async fn serve_tls(
                     Err(e) => { tracing::warn!(error = %e, "accept failed"); continue; }
                 };
                 let acceptor = acceptor.clone();
-                let service = TowerToHyperService::new(app.clone());
+                let app = app.clone();
                 tokio::spawn(async move {
                     match acceptor.accept(stream).await {
                         Ok(tls) => {
+                            // 注入对端地址，使 TLS 路径与明文体一致（ClientIp 限速/审计可用）
+                            let conn_app = app.layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+                            let service = TowerToHyperService::new(conn_app);
                             if let Err(e) = ConnBuilder::new(TokioExecutor::new())
                                 .serve_connection_with_upgrades(TokioIo::new(tls), service)
                                 .await

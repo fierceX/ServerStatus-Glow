@@ -18,7 +18,7 @@ cargo run -p glow-server -- --config config.local.toml --dev-insecure
 # 校验配置
 cargo run -p glow-server -- --config config.local.toml --config-test
 
-# 客户端：注册（一次性注册码，见 config.toml registration_codes）→ 运行
+# 客户端：注册（一次性注册码；config.toml 默认空，显式配置 registration_codes 或 SSR_REGISTER_CODE）→ 运行
 cargo run -p glow-collector -- --register-code CODE --addr http://127.0.0.1:8080/report
 cargo run -p glow-collector -- --config client.toml
 ```
@@ -27,12 +27,47 @@ cargo run -p glow-collector -- --config client.toml
 
 - `POST /report` — 唯一上报通道（protobuf + HMAC；204/400/401/429/5xx）
 - `POST /api/v1/register` — 一次性注册码发放 `host_id/key_id/secret`
-- `POST /api/v1/admin/auth` — JWT 登录；`GET /api/v1/admin/hosts`（Bearer）
+- `POST /api/v1/admin/auth` — JWT 登录（按 IP 失败限速：5 次/300s）；`GET /api/v1/admin/hosts`（Bearer）
 - `GET /api/v1/status|hosts|history|alerts|incidents|uptime`（alerts 仅返回 firing）
 - 管理（Bearer JWT）：`/api/v1/admin/hosts`、`/rules`(CRUD+dry-run)、`/silences`、`/maintenance`
+  - 写操作与 `/users`、`/audit`、`/probes` 仅 `admin` 角色；`viewer` 按用户 `group_scope`（逗号分隔 group_id）过滤可见主机、规则、静默/维护窗口与 dry-run 结果；空 `group_scope` 的 viewer 默认不可见任何主机。
 - `GET /api/v1/export?format=csv` — text/csv 分块流式
-- `GET /healthz`、`GET /openapi.json`
+- `GET /openapi.json`；`GET /healthz`（DB 可读+可写、聚合 5 周期/清理 25h 心跳）；`GET /metrics`（Prometheus 文本：
+  ingest/告警/outbox/probe 计数、写队列深度/容量、写延迟直方图、429 计数、outbox 积压、聚合滞后/清理心跳、DB 大小）
+- 通知渠道配置（`config.toml`，重启生效；`GET /api/v1/admin/channels` 只读列出 name/kind）：
+
+```toml
+[alerts.channels.log]
+type = "log"
+
+[alerts.channels.webhook]
+type = "webhook"
+url = "https://example.com/glow-hook"
+secret = ""          # 可选；设置后携带 X-Glow-Signature: sha256=<hmac_hex>
+timeout_ms = 5000
+```
+
+  规则 `channels` 指定通知渠道名（空则不产生 outbox 通知）；冷却期内状态正常评估但不重复通知。
+  外部探测结果（`probe_ok` / `probe_latency_ms` / `probe_cert_days`）可直接用于告警规则，
+  SSL 探测额外输出证书到期剩余天数。
 - `GET /internal/*` — 仅 service token（`x-service-token`），供未来 glow-ai 只读使用
+
+## 安全与部署
+
+- **默认监听与 TLS**：示例配置 `http_tls = "off"`，仅适合本地/内网或置于 TLS 反向代理之后。
+  公网部署请启用 `http_tls = "tls"|"mtls"`，或在反代层终止 TLS，并限制 `/api/v1/admin/*`、
+  `/api/v1/register`、`/report` 的访问来源。
+- **公开只读端点**：`/api/v1/status|hosts|history|alerts|incidents|uptime|probes|maintenance`
+  与 SPA 静态资源设计为公开只读（不要求登录），用于状态页；不要将管理接口与公开状态页混在同一无鉴权边界内，
+  也不需要登录即可读取的部署请自行通过反代/IP 白名单限制。
+- **注册码**：`config.toml` 默认 `registration_codes = []`（不预置可用口令）；需要注册时显式填写一次性码，
+  注册成功后即落库消费。
+- **反向代理转发头**：仅当直连 peer 命中 `trusted_proxies`（IP 或 CIDR）时才采信 `X-Forwarded-For`，
+  按从右向左跳过受信代理取第一个非受信地址；未配置时完全忽略转发头。TLS 与明文路径都注入对端地址，
+  登录失败限速按此真实 IP 计数。
+- **凭证比较**：配置管理员口令与 `internal_token` 使用恒定时间比较；DB 用户口令使用 Argon2。
+- **Docker Compose**：挂载 `./data:/data`（保留 `stats.db` 及 `-wal/-shm`），而非单挂 `stats.db` 文件；
+  首次启动前确保宿主 `./data` 对容器用户 `10001` 可写（如 `mkdir -p data && sudo chown 10001:10001 data`）。
 
 ## vnStat 月流量（可选）
 
@@ -87,7 +122,7 @@ make cross                                  # 交叉构建 Linux musl + FreeBSD�
 
 - MSRV：1.94（CI：stable 1.96 + 1.94 双 job）
 - 数据库：初始 Schema v1（`schema/schema.sql`）+ 迁移 v2（注册码落库）/v3（`alert_transitions` 自增修复）/
-  v4（`vnstat_monthly` 月流量）；`PRAGMA user_version` 演进，服务启动时自动迁移。**全新安装**，不兼容、不迁移旧 `stats.db`。
+  v4（`vnstat_monthly` 月流量）/v5（`probe_alert_state` 探测告警状态）；`PRAGMA user_version` 演进，服务启动时自动迁移。**全新安装**，不兼容、不迁移旧 `stats.db`。
 - OpenAPI 契约：`utoipa` DTO 为唯一 REST 契约源，`glow-server --openapi` 导出 `openapi.json`，
   `openapi-typescript` 生成前端类型；CI 做 drift diff。
 - CI：`cargo fmt/clippy/test`（1.96 + 1.94 MSRV）、schema 初始化 + `foreign_key_check` + v2 迁移断言、
@@ -103,17 +138,20 @@ M2 collector + 注册 + status/history API + 最小 SPA ✅
 旧前端配置/旧 systemd 名/调试产物拆迁）
 M3 告警引擎/Incident/可用性/维护窗口/静默 ✅
 （规则 CRUD + dry-run、`inactive→pending→firing→recovered` 持久化状态机、冷却/flapping/silence/maintenance、
-NodeDown/NodeUp Incident、outbox 幂等/指数退避/notification_log（**渠道适配器本期未接入**）、
-`/api/v1/alerts|incidents` 过滤、uptime 含 MTTR/MTBF 且缺失 bucket 计入不可用）
+NodeDown/NodeUp Incident、outbox 幂等/指数退避/notification_log；内置 `log` 与 `webhook` 渠道（可选 HMAC）、
+外部探测告警（probe_ok/probe_latency_ms/probe_cert_days）与 SSL 证书到期解析；
+`/api/v1/alerts|incidents` 过滤、uptime 按 bucket 对齐/排除未完成 bucket/MTTR 仅已关闭事故）
 M4 管理与探测（后端）✅
-（hosts CRUD（DB 事实源，TOML 仅种子）、rules/silences/maintenance CRUD、users+argon2/角色/API key、
-audit_log、外部探测 tcp/http(s)/dns/ssl（TLS 握手）runner + `/api/v1/probes` 最新结果）
+（hosts CRUD（DB 事实源，TOML 仅种子）、rules/silences/maintenance/users+argon2/角色/API key、
+`group_scope` 按 host 分组过滤、audit_log、外部探测 tcp/http(s)/dns/ssl runner + `/api/v1/probes` 最新结果、
+探测/登录/注册限速与恒定时间口令比较、TLS/反代真实 IP 注入）
 M5 可观测性与前端（核心）✅
-（`/healthz`（DB+聚合心跳）、`/metrics`（Prometheus 文本）、export `kind=history|disks|net_quality|custom`、
+（`/healthz`（DB 可读+可写+聚合/清理心跳）、`/metrics`（计数/队列/写延迟直方图/429/outbox 积压/聚合滞后）、
+`/api/v1/admin/channels` 渠道只读列表、export `kind=history|disks|net_quality|custom`（仅 csv）、
 SQLite 每日 `VACUUM INTO` 备份（保留 N 份）、TLS `http_tls=off|tls|mtls`（tokio-rustls + hyper-util）、
-前端：hash 路由（仪表盘/告警/状态页/管理）、搜索/分组过滤、告警面板+事故时间线、主机详情抽屉、
-管理页（规则/主机/用户/静默/维护/探测/审计）、暗色模式、`StatusChart` dataZoom）
-M5-P2（i18n/PWA/报表）与 M6 glow-ai ◻
+前端：hash 路由（仪表盘/告警/状态页/报表/管理）、搜索/分组过滤、告警面板+事故详情抽屉、主机详情抽屉、
+管理页（规则编辑/启停/渠道勾选、主机/探测编辑、用户/静默/维护/审计）、暗色模式、`StatusChart` dataZoom）
+M5-P2（i18n/PWA）与 M6 glow-ai ◻（报表页已提供可用性/历史点/CSV 导出）
 
 ## 许可
 

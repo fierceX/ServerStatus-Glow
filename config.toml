@@ -21,7 +21,9 @@ internal_token = ""
 # master_key = ""
 
 # 一次性注册码（POST /api/v1/register 使用；服务注册并落库）
-registration_codes = ["my-first-code"]
+# 默认留空：需要注册主机时显式填写（或用环境变量 SSR_REGISTER_CODE 追加），用完即废。
+registration_codes = []
+# 例：registration_codes = ["replace-with-a-one-time-code"]
 
 # TOML 启动种子主机（元数据落库；运行期以 DB 为准）
 seed_hosts = [
@@ -39,7 +41,24 @@ alerts.flapping_threshold = 6
 alerts.outbox_batch = 20
 alerts.outbox_max_attempts = 5
 
+# 通知渠道（可选；名称对应规则的 notify_channels；未配置时告警只落库不发送）
+# [alerts.channels.log]
+# type = "log"
+#
+# [alerts.channels.webhook]
+# type = "webhook"
+# url = "https://example.com/glow-hook"
+# secret = ""          # 可选：设置后携带 X-Glow-Signature: sha256=<hmac_hex>
+# timeout_ms = 5000
+
+# 受信反向代理（IP 或 CIDR）：仅当直连 peer 命中该列表时才采信 X-Forwarded-For，
+# 从右向左跳过受信代理取第一个非受信地址；留空 = 忽略转发头（防伪造）。
+trusted_proxies = []
+# 例：trusted_proxies = ["127.0.0.1", "10.0.0.0/8"]
+
 # TLS：off | tls | mtls（证书文件见 scripts/gen_certs.sh）
+# 注意：默认 off 仅适合本地/内网；公网部署请启用 tls 或置于 TLS 反代后，并限制
+# /api/v1/admin/*、/api/v1/register 与 /report 的暴露面（公开只读端点见 README）。
 http_tls = "off"
 tls_cert = "certs/server.pem"
 tls_key = "certs/server.key"

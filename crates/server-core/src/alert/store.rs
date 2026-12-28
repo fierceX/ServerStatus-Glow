@@ -33,6 +33,9 @@ impl RuleInput {
                 | "ping_latency"
                 | "ping_loss"
                 | "online"
+                | "probe_ok"
+                | "probe_latency_ms"
+                | "probe_cert_days"
         ) {
             return Err(ServiceError::invalid(format!("unsupported metric {}", self.metric)));
         }
@@ -143,6 +146,8 @@ pub fn delete_rule(conn: &mut Connection, id: i64) -> Result<bool> {
 pub struct Snapshot {
     pub states: HashMap<(i64, i64), StateRow>,
     pub transitions: HashMap<(i64, i64), i64>,
+    pub probe_states: HashMap<(i64, String), StateRow>,
+    pub probe_transitions: HashMap<(i64, String), i64>,
     pub open_alert_hosts: HashSet<(i64, i64)>,
     pub open_down_hosts: HashSet<i64>,
     pub silences: Vec<WindowScope>,
@@ -192,14 +197,57 @@ pub fn load_snapshot(conn: &Connection, now: i64, flapping_window_secs: i64) -> 
         }
     }
 
+    let mut probe_states = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT rule_id, probe_id, phase, condition_since, fired_at, last_transition_at,
+                    last_notified_at, cooldown_until, flapping_count
+             FROM probe_alert_state",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                (r.get::<_, i64>(0)?, r.get::<_, String>(1)?),
+                StateRow {
+                    phase: Phase::parse(&r.get::<_, String>(2)?),
+                    condition_since: r.get(3)?,
+                    fired_at: r.get(4)?,
+                    last_transition_at: r.get(5)?,
+                    last_notified_at: r.get(6)?,
+                    cooldown_until: r.get(7)?,
+                    flapping_count: r.get(8)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            probe_states.insert(k, v);
+        }
+    }
+
+    let mut probe_transitions = HashMap::new();
+    {
+        let since = now - flapping_window_secs.max(1);
+        let mut stmt = conn.prepare(
+            "SELECT rule_id, probe_id, COUNT(*) FROM probe_alert_transitions WHERE ts>=?1 GROUP BY rule_id, probe_id",
+        )?;
+        let rows = stmt.query_map([since], |r| {
+            Ok(((r.get::<_, i64>(0)?, r.get::<_, String>(1)?), r.get::<_, i64>(2)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            probe_transitions.insert(k, v);
+        }
+    }
+
     let mut open_alert_hosts = HashSet::new();
     {
         let mut stmt =
             conn.prepare("SELECT rule_id, host_id FROM incidents WHERE ended_at IS NULL AND kind='Alert'")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?)))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)))?;
         for row in rows {
             let (rule, host) = row?;
-            if let Some(rule) = rule {
+            // 探测类 Alert incident 的 host_id 为 NULL（host_name=probe_id），不进入主机集合。
+            if let (Some(rule), Some(host)) = (rule, host) {
                 open_alert_hosts.insert((rule, host));
             }
         }
@@ -230,11 +278,44 @@ pub fn load_snapshot(conn: &Connection, now: i64, flapping_window_secs: i64) -> 
     Ok(Snapshot {
         states,
         transitions,
+        probe_states,
+        probe_transitions,
         open_alert_hosts,
         open_down_hosts,
         silences,
         maintenance,
     })
+}
+
+/// 取每个启用探测的最新一行结果（无结果的探测不参与评估）。
+pub fn load_probes(conn: &Connection) -> Result<Vec<ProbeView>> {
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.kind, p.target, r.ts, r.ok, r.latency_ms, r.detail_json
+         FROM probes p
+         JOIN probe_results r ON r.probe_id = p.id
+            AND r.ts = (SELECT MAX(ts) FROM probe_results WHERE probe_id = p.id)
+         WHERE p.enabled = 1
+         ORDER BY p.id",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let detail: Option<String> = r.get(6)?;
+            let cert_days_left = detail
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|v| v.get("cert_days_left").and_then(|x| x.as_f64()));
+            Ok(ProbeView {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                target: r.get(2)?,
+                ts: r.get(3)?,
+                ok: r.get::<_, Option<i64>>(4)?.map(|v| v != 0),
+                latency_ms: r.get(5)?,
+                cert_days_left,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 pub fn load_windows(conn: &Connection, sql: &str, now: i64) -> Result<Vec<WindowScope>> {
@@ -379,7 +460,7 @@ pub fn apply_tick(conn: &mut Connection, now: i64, actions: &[Action], cfg: &App
                     "event": "AlertTriggered",
                     "ts": now,
                 });
-                report.outbox_enqueued += enqueue_outbox(
+                let enqueued = enqueue_outbox(
                     &tx,
                     &format!("alert:{rule_id}:{host_id}:{now}"),
                     channels,
@@ -387,6 +468,13 @@ pub fn apply_tick(conn: &mut Connection, now: i64, actions: &[Action], cfg: &App
                     &payload,
                     now,
                 )?;
+                if enqueued > 0 {
+                    tx.execute(
+                        "UPDATE alert_state SET last_notified_at=?3 WHERE rule_id=?1 AND host_id=?2",
+                        params![rule_id, host_id, now],
+                    )?;
+                }
+                report.outbox_enqueued += enqueued;
             }
             Action::Recover {
                 rule_id,
@@ -418,7 +506,7 @@ pub fn apply_tick(conn: &mut Connection, now: i64, actions: &[Action], cfg: &App
                     "event": "AlertRecovered",
                     "ts": now,
                 });
-                report.outbox_enqueued += enqueue_outbox(
+                let enqueued = enqueue_outbox(
                     &tx,
                     &format!("alert-recover:{rule_id}:{host_id}:{now}"),
                     channels,
@@ -426,6 +514,13 @@ pub fn apply_tick(conn: &mut Connection, now: i64, actions: &[Action], cfg: &App
                     &payload,
                     now,
                 )?;
+                if enqueued > 0 {
+                    tx.execute(
+                        "UPDATE alert_state SET last_notified_at=?3 WHERE rule_id=?1 AND host_id=?2",
+                        params![rule_id, host_id, now],
+                    )?;
+                }
+                report.outbox_enqueued += enqueued;
             }
             Action::CancelPending { rule_id, host_id } => {
                 upsert_state_inactive(&tx, *rule_id, *host_id, now)?;
@@ -433,6 +528,174 @@ pub fn apply_tick(conn: &mut Connection, now: i64, actions: &[Action], cfg: &App
                     &tx,
                     *rule_id,
                     *host_id,
+                    now,
+                    "pending",
+                    "inactive",
+                    "pending_cancelled",
+                    "",
+                )?;
+                report.transitions += 1;
+            }
+            Action::ProbePending {
+                rule_id,
+                probe_id,
+                value,
+                ..
+            } => {
+                upsert_probe_state(
+                    &tx,
+                    *rule_id,
+                    probe_id,
+                    Some(Phase::Pending),
+                    Some(now),
+                    None,
+                    Some(*value),
+                    now,
+                    None,
+                )?;
+                insert_probe_transition(&tx, *rule_id, probe_id, now, "inactive", "pending", "pending", "")?;
+                report.transitions += 1;
+            }
+            Action::ProbeFire {
+                rule_id,
+                rule_name,
+                severity,
+                probe_id,
+                value,
+                channels,
+            } => {
+                let flapping = probe_transition_count(&tx, *rule_id, probe_id, now - cfg.flapping_window_secs)?;
+                upsert_probe_state(
+                    &tx,
+                    *rule_id,
+                    probe_id,
+                    Some(Phase::Firing),
+                    None,
+                    Some(now),
+                    Some(*value),
+                    now,
+                    Some(flapping),
+                )?;
+                insert_probe_transition(&tx, *rule_id, probe_id, now, "pending", "firing", "fired", "")?;
+                report.transitions += 1;
+                let detail = serde_json::json!({
+                    "rule_id": rule_id,
+                    "rule_name": rule_name,
+                    "value": value,
+                    "severity": severity,
+                    "probe_id": probe_id,
+                });
+                tx.execute(
+                    "INSERT INTO alerts(host_id, kind, ts, detail_json) VALUES(NULL, 'Alert', ?1, ?2)",
+                    params![now, detail.to_string()],
+                )?;
+                if open_probe_incident(&tx, *rule_id, probe_id)?.is_none() {
+                    let meta: Option<(String, String)> = tx
+                        .query_row("SELECT kind, target FROM probes WHERE id=?1", [probe_id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                        .optional()?;
+                    let meta_json = match meta {
+                        Some((kind, target)) => {
+                            serde_json::json!({"probe_id": probe_id, "kind": kind, "target": target})
+                        }
+                        None => serde_json::json!({"probe_id": probe_id}),
+                    };
+                    tx.execute(
+                        "INSERT INTO incidents(host_id, host_name, host_meta_json, kind, severity, started_at, rule_id, detail_json)
+                         VALUES(NULL, ?1, ?2, 'Alert', ?3, ?4, ?5, ?6)",
+                        params![
+                            probe_id,
+                            meta_json.to_string(),
+                            severity,
+                            now,
+                            rule_id,
+                            detail.to_string()
+                        ],
+                    )?;
+                    report.incidents_opened += 1;
+                }
+                let payload = serde_json::json!({
+                    "probe": probe_id,
+                    "rule": rule_name,
+                    "rule_id": rule_id,
+                    "value": value,
+                    "severity": severity,
+                    "event": "AlertTriggered",
+                    "ts": now,
+                });
+                let enqueued = enqueue_outbox(
+                    &tx,
+                    &format!("probe-alert:{rule_id}:{probe_id}:{now}"),
+                    channels,
+                    "AlertTriggered",
+                    &payload,
+                    now,
+                )?;
+                if enqueued > 0 {
+                    tx.execute(
+                        "UPDATE probe_alert_state SET last_notified_at=?3 WHERE rule_id=?1 AND probe_id=?2",
+                        params![rule_id, probe_id, now],
+                    )?;
+                }
+                report.outbox_enqueued += enqueued;
+            }
+            Action::ProbeRecover {
+                rule_id,
+                rule_name,
+                severity,
+                probe_id,
+                value,
+                channels,
+            } => {
+                upsert_probe_state_cooldown(&tx, *rule_id, probe_id, Some(*value), now, now + cfg.cooldown_secs)?;
+                insert_probe_transition(&tx, *rule_id, probe_id, now, "firing", "inactive", "recovered", "")?;
+                report.transitions += 1;
+                report.incidents_closed += close_probe_incidents(&tx, *rule_id, probe_id, now)?;
+                tx.execute(
+                    "INSERT INTO alerts(host_id, kind, ts, detail_json) VALUES(NULL, 'AlertRecovered', ?1, ?2)",
+                    params![
+                        now,
+                        serde_json::json!({
+                            "rule_id": rule_id,
+                            "rule_name": rule_name,
+                            "probe_id": probe_id,
+                            "value": value
+                        })
+                        .to_string()
+                    ],
+                )?;
+                let payload = serde_json::json!({
+                    "probe": probe_id,
+                    "rule": rule_name,
+                    "rule_id": rule_id,
+                    "value": value,
+                    "severity": severity,
+                    "event": "AlertRecovered",
+                    "ts": now,
+                });
+                let enqueued = enqueue_outbox(
+                    &tx,
+                    &format!("probe-alert-recover:{rule_id}:{probe_id}:{now}"),
+                    channels,
+                    "AlertRecovered",
+                    &payload,
+                    now,
+                )?;
+                if enqueued > 0 {
+                    tx.execute(
+                        "UPDATE probe_alert_state SET last_notified_at=?3 WHERE rule_id=?1 AND probe_id=?2",
+                        params![rule_id, probe_id, now],
+                    )?;
+                }
+                report.outbox_enqueued += enqueued;
+            }
+            Action::ProbeCancelPending { rule_id, probe_id } => {
+                upsert_probe_state_inactive(&tx, *rule_id, probe_id, now)?;
+                insert_probe_transition(
+                    &tx,
+                    *rule_id,
+                    probe_id,
                     now,
                     "pending",
                     "inactive",
@@ -483,6 +746,128 @@ pub fn apply_tick(conn: &mut Connection, now: i64, actions: &[Action], cfg: &App
     }
     tx.commit()?;
     Ok(report)
+}
+
+fn open_probe_incident(conn: &Connection, rule_id: i64, probe_id: &str) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM incidents WHERE host_id IS NULL AND host_name=?1 AND rule_id=?2 \
+             AND kind='Alert' AND ended_at IS NULL LIMIT 1",
+            params![probe_id, rule_id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn close_probe_incidents(conn: &Connection, rule_id: i64, probe_id: &str, now: i64) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE incidents SET ended_at=?3 WHERE host_id IS NULL AND host_name=?1 AND rule_id=?2 \
+         AND kind='Alert' AND ended_at IS NULL",
+        params![probe_id, rule_id, now],
+    )?)
+}
+
+fn probe_transition_count(conn: &Connection, rule_id: i64, probe_id: &str, since: i64) -> Result<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM probe_alert_transitions WHERE rule_id=?1 AND probe_id=?2 AND ts>=?3",
+        params![rule_id, probe_id, since],
+        |r| r.get(0),
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_probe_transition(
+    conn: &Connection,
+    rule_id: i64,
+    probe_id: &str,
+    ts: i64,
+    from: &str,
+    to: &str,
+    event: &str,
+    reason: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO probe_alert_transitions(rule_id, probe_id, ts, from_phase, to_phase, event, reason)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![rule_id, probe_id, ts, from, to, event, reason],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upsert_probe_state(
+    conn: &Connection,
+    rule_id: i64,
+    probe_id: &str,
+    phase: Option<Phase>,
+    condition_since: Option<i64>,
+    fired_at: Option<i64>,
+    last_value: Option<f64>,
+    now: i64,
+    flapping_count: Option<i64>,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO probe_alert_state(rule_id, probe_id, phase, condition_since, fired_at, last_transition_at,
+            last_notified_at, cooldown_until, flapping_count, last_value, last_eval_ts)
+         VALUES(?1,?2,?3,?4,?5,?6,NULL,NULL,?7,?8,?9)
+         ON CONFLICT(rule_id, probe_id) DO UPDATE SET
+            phase=excluded.phase,
+            condition_since=excluded.condition_since,
+            fired_at=COALESCE(excluded.fired_at, probe_alert_state.fired_at),
+            last_transition_at=excluded.last_transition_at,
+            flapping_count=COALESCE(excluded.flapping_count, probe_alert_state.flapping_count),
+            last_value=excluded.last_value,
+            last_eval_ts=excluded.last_eval_ts",
+        params![
+            rule_id,
+            probe_id,
+            phase.map(|p| p.as_str()).unwrap_or("inactive"),
+            condition_since,
+            fired_at,
+            now,
+            flapping_count,
+            last_value,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn upsert_probe_state_cooldown(
+    conn: &Connection,
+    rule_id: i64,
+    probe_id: &str,
+    last_value: Option<f64>,
+    now: i64,
+    cooldown_until: i64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO probe_alert_state(rule_id, probe_id, phase, condition_since, fired_at, last_transition_at,
+            last_notified_at, cooldown_until, flapping_count, last_value, last_eval_ts)
+         VALUES(?1,?2,'inactive',NULL,NULL,?3,NULL,?4,0,?5,?3)
+         ON CONFLICT(rule_id, probe_id) DO UPDATE SET
+            phase='inactive',
+            condition_since=NULL,
+            fired_at=NULL,
+            last_transition_at=excluded.last_transition_at,
+            cooldown_until=excluded.cooldown_until,
+            last_value=excluded.last_value,
+            last_eval_ts=excluded.last_eval_ts",
+        params![rule_id, probe_id, now, cooldown_until, last_value],
+    )?;
+    Ok(())
+}
+
+fn upsert_probe_state_inactive(conn: &Connection, rule_id: i64, probe_id: &str, now: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO probe_alert_state(rule_id, probe_id, phase, condition_since, last_transition_at, last_eval_ts)
+         VALUES(?1,?2,'inactive',NULL,?3,?3)
+         ON CONFLICT(rule_id, probe_id) DO UPDATE SET
+            phase='inactive', condition_since=NULL, last_transition_at=excluded.last_transition_at,
+            last_eval_ts=excluded.last_eval_ts",
+        params![rule_id, probe_id, now],
+    )?;
+    Ok(())
 }
 
 fn host_meta(conn: &Connection, host_id: i64) -> Result<serde_json::Value> {

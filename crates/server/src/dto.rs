@@ -585,6 +585,12 @@ pub struct ApiKeyDto {
 }
 
 #[derive(Debug, Serialize, ToSchema)]
+pub struct ChannelInfoDto {
+    pub name: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
 pub struct AuditDto {
     pub id: i64,
     pub actor: String,
