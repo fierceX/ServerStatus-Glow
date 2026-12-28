@@ -388,3 +388,32 @@ async fn aggregator_reads_disks_from_upper_agg() {
     drop(conn);
     handle.abort();
 }
+
+/// raw 缺口超过 batch_buckets 时，1m 聚合必须跳过空 bucket 继续推进，
+/// 否则 last_bucket 永远停在缺口前，后续历史数据无法聚合（NAS 报表无数据回归）。
+#[tokio::test]
+async fn aggregator_minute_skips_raw_gap_larger_than_batch() {
+    let store = SqliteStore::open_ephemeral().unwrap();
+    let writer = store.open_writer().unwrap();
+    let (q, handle) = WriteQueue::spawn(writer, 256, 256);
+
+    // 有数据 bucket: 0, 360, 420；1..=5 为空缺口；batch_buckets=2
+    let rows: Vec<(i64, i64, f64)> = vec![(0, 1, 10.0), (360, 2, 20.0), (420, 3, 30.0)];
+    insert_raw_rows_with_seq(&q, "h1", true, &rows).await;
+
+    let now: NowFn = Arc::new(|| 600);
+    let agg = Aggregator::new(store.clone(), q.clone(), now, 2, 0);
+    let n1 = agg.run(Granularity::Minute).await.unwrap();
+    assert_eq!(n1, 2, "首个批次应写入 0 与 360（跳过空桶 60..=300）");
+    let n2 = agg.run(Granularity::Minute).await.unwrap();
+    assert_eq!(n2, 1, "下一批次应写入 420");
+
+    let conn = store.read().unwrap();
+    assert!(read_agg(&q, &conn, "h1", 60, 0).is_some());
+    assert!(read_agg(&q, &conn, "h1", 60, 360).is_some());
+    assert!(read_agg(&q, &conn, "h1", 60, 420).is_some());
+    assert!(read_agg(&q, &conn, "h1", 60, 60).is_none(), "空桶不应写入");
+    drop(conn);
+    assert_eq!(agg.run(Granularity::Minute).await.unwrap(), 0);
+    handle.abort();
+}

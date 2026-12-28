@@ -136,11 +136,16 @@ impl Aggregator {
 
         // 2) 新增 bucket：从 last_bucket+g 开始（或最早 raw），批量上限 batch_buckets。
         let new_start = last_bucket.map(|lb| lb + g).unwrap_or(floor);
-        let mut buckets: Vec<i64> = Vec::new();
-        let mut b = new_start;
-        while b <= closed && buckets.len() < self.batch_buckets {
-            // 上游覆盖检查：上一级必须有完整覆盖 [b, b+g)
-            if gran != Granularity::Minute {
+        let buckets: Vec<i64> = if gran == Granularity::Minute {
+            // 直接列出 raw 中实际存在的 minute bucket：跳过空桶（raw 缺口），
+            // 避免缺口 > batch_buckets 时反复扫描同一批空桶导致游标永不推进。
+            self.raw_buckets(host_id, new_start, closed + g, g, self.batch_buckets)
+                .await?
+        } else {
+            let mut buckets = Vec::new();
+            let mut b = new_start;
+            while b <= closed && buckets.len() < self.batch_buckets {
+                // 上游覆盖检查：上一级必须有完整覆盖 [b, b+g)
                 let prev = prev_gran(gran).unwrap_or(Granularity::Day).as_secs();
                 let expect = g / prev;
                 let count = self.count_upstream(host_id, prev, b, b + g).await?;
@@ -149,10 +154,11 @@ impl Aggregator {
                     b += g;
                     continue;
                 }
+                buckets.push(b);
+                b += g;
             }
-            buckets.push(b);
-            b += g;
-        }
+            buckets
+        };
 
         for bucket_ts in buckets {
             let row = self.compute(host_id, gran, bucket_ts).await?;
@@ -185,6 +191,25 @@ impl Aggregator {
         })
         .await
         .map_err(|e| ServiceError::internal(format!("agg count panic: {e}")))?
+    }
+
+    /// 列出 [start, end) 内实际存在 raw 数据的 bucket_ts（按 g 对齐、升序、最多 limit 个）。
+    async fn raw_buckets(&self, host_id: i64, start: i64, end: i64, g: i64, limit: usize) -> Result<Vec<i64>> {
+        let conn = self.store.read()?;
+        let lim = limit.max(1) as i64;
+        tokio::task::spawn_blocking(move || {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT ts - (ts % ?1) AS b FROM stats_raw \
+                 WHERE host_id=?2 AND ts>=?3 AND ts<?4 \
+                 ORDER BY b ASC LIMIT ?5",
+            )?;
+            let rows = stmt
+                .query_map(rusqlite::params![g, host_id, start, end, lim], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            Ok::<_, ServiceError>(rows)
+        })
+        .await
+        .map_err(|e| ServiceError::internal(format!("agg raw buckets panic: {e}")))?
     }
 
     /// 计算一个 bucket 的聚合行（读连接；不含写）。
